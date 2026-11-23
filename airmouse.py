@@ -21,9 +21,9 @@ VK_LEFT = 0x25
 VK_RIGHT = 0x27
 VK_W = 0x57
 
-# Keyboard click testing keys
-VK_OEM_PERIOD = 0x2E   # '.' and '>' key
-VK_OEM_COMMA = 0x2F    # '/' and '?' key
+# Keyboard click testing keys (correct Windows VK codes)
+VK_OEM_PERIOD = 0xBE   # '.' and '>' key -> Left Click
+VK_OEM_2 = 0xBF        # '/' and '?' key -> Right Click
 
 
 def find_esp32_port() -> str | None:
@@ -67,6 +67,9 @@ def main() -> None:
 
     frame_count = 0
     prev_l, prev_r = 0, 0
+    # Keyboard click-test state (tracks hold across console frames without GUI message loop)
+    kb_l = 0  # 0 = up, 1 = pressed held, 2 = just released
+    kb_r = 0  # 0 = up, 1 = pressed held, 2 = just released
     try:
         while True:
             line = ser.readline().decode("utf-8", errors="ignore").strip()
@@ -96,13 +99,19 @@ def main() -> None:
             if dx != 0 or dy != 0:
                 user32.mouse_event(MOUSEEVENTF_MOVE, dx, dy, 0, 0)
 
-            if l != prev_l:
-                user32.mouse_event(MOUSEEVENTF_LEFTDOWN if l else MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-                prev_l = l
+            # --- Combine keyboard click-test state with ESP32 button states ---
+            # Left click: active if ESP32 button l=1 OR keyboard . key is held
+            left_active = l | kb_l
+            # Right click: active if ESP32 button r=1 OR keyboard / key is held
+            right_active = r | kb_r
 
-            if r != prev_r and gest == 0:
-                user32.mouse_event(MOUSEEVENTF_RIGHTDOWN if r else MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
-                prev_r = r
+            if left_active != prev_l:
+                user32.mouse_event(MOUSEEVENTF_LEFTDOWN if left_active else MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                prev_l = left_active
+
+            if right_active != prev_r and gest == 0:
+                user32.mouse_event(MOUSEEVENTF_RIGHTDOWN if right_active else MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
+                prev_r = right_active
 
             if gest == 1:
                 # Double-flick -> Ctrl + Alt + Shift + W (AutoHotkey v2 workflow trigger)
@@ -114,19 +123,28 @@ def main() -> None:
                 # Right-hold + Right flick -> Snap window right (Win + Right)
                 press_combo([VK_LWIN, VK_RIGHT])
 
-            # --- Keyboard click testing (for diagnostics) ---
-            # '.' or '>' key (0x2E) -> simulate Left Click toggle
-            if user32.GetKeyState(VK_OEM_PERIOD) < 0:
-                user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-                time.sleep(0.05)
-                user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-                time.sleep(0.1)
-            # '/' or '?' key (0x2F) -> simulate Right Click toggle
-            if user32.GetKeyState(VK_OEM_COMMA) < 0:
-                user32.mouse_event(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0)
-                time.sleep(0.05)
-                user32.mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
-                time.sleep(0.1)
+            # --- Keyboard hold detection (GetAsyncKeyState works in console apps) ---
+            # '.' / '>' key -> Left Click hold
+            if user32.GetAsyncKeyState(VK_OEM_PERIOD) & 0x8000:
+                kb_l = 1  # key is held down
+            else:
+                # key was just released
+                if kb_l == 1:
+                    kb_l = 2  # mark as released
+                    user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                if kb_l >= 2:
+                    kb_l = 0  # reset after processed
+
+            # '/' / '?' key -> Right Click hold
+            if user32.GetAsyncKeyState(VK_OEM_2) & 0x8000:
+                kb_r = 1  # key is held down
+            else:
+                # key was just released
+                if kb_r == 1:
+                    kb_r = 2  # mark as released
+                    user32.mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
+                if kb_r >= 2:
+                    kb_r = 0  # reset after processed
 
     except KeyboardInterrupt:
         print("\nStopping Air-Mouse bridge...")
