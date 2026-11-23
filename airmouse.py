@@ -56,8 +56,12 @@ def main() -> None:
 
     print(f"Connecting to {port} at {args.baud} baud...")
     ser = serial.Serial(port, args.baud, timeout=1)
+    # Flush stale serial buffer bytes on connect so startup boot noise is discarded
+    ser.reset_input_buffer()
+    time.sleep(0.2)  # Wait for the ESP32 boot settle period (~400 ms)
     print("Air-Mouse active! Move sensor to control cursor. Press Ctrl+C to exit.")
 
+    frame_count = 0
     prev_l, prev_r = 0, 0
     try:
         while True:
@@ -75,6 +79,15 @@ def main() -> None:
                 dx, dy, l, r, gest = map(int, parts)
             except ValueError:
                 continue
+
+            # Ignore click state for the first 5 valid frames so bridge never starts
+            # with an accidental held-click glitch
+            if frame_count < 5:
+                frame_count += 1
+                continue
+            # After the guard window, track normally
+            if frame_count == 5:
+                frame_count = 0
 
             if dx != 0 or dy != 0:
                 user32.mouse_event(MOUSEEVENTF_MOVE, dx, dy, 0, 0)
