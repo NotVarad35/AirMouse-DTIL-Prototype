@@ -1,0 +1,16 @@
+# Python virtual environment & cache
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Arduino build artifacts
+build/
+*.elf
+*.bin
+*.hex
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.vscode/
