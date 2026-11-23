@@ -21,6 +21,10 @@ VK_LEFT = 0x25
 VK_RIGHT = 0x27
 VK_W = 0x57
 
+# Keyboard click testing keys
+VK_OEM_PERIOD = 0x2E   # '.' and '>' key
+VK_OEM_COMMA = 0x2F    # '/' and '?' key
+
 
 def find_esp32_port() -> str | None:
     ports = list(serial.tools.list_ports.comports())
@@ -109,6 +113,20 @@ def main() -> None:
             elif gest == 3:
                 # Right-hold + Right flick -> Snap window right (Win + Right)
                 press_combo([VK_LWIN, VK_RIGHT])
+
+            # --- Keyboard click testing (for diagnostics) ---
+            # '.' or '>' key (0x2E) -> simulate Left Click toggle
+            if user32.GetKeyState(VK_OEM_PERIOD) < 0:
+                user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+                time.sleep(0.05)
+                user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                time.sleep(0.1)
+            # '/' or '?' key (0x2F) -> simulate Right Click toggle
+            if user32.GetKeyState(VK_OEM_COMMA) < 0:
+                user32.mouse_event(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0)
+                time.sleep(0.05)
+                user32.mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
+                time.sleep(0.1)
 
     except KeyboardInterrupt:
         print("\nStopping Air-Mouse bridge...")

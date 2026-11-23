@@ -2,45 +2,45 @@
 
 // --- Pin Definitions ---
 const int PAUSE_PIN = 18; // SPDT switch to GND (LOW = Paused)
-const int BTN_LEFT  = 19; // Tactile Left-Click to GND (backup / digital)
+const int BTN_LEFT  = 19; // Tactile Left-Click to GND
 const int BTN_RIGHT = 23; // Tactile Right-Click to GND
-const int FLEX_PIN  = 34; // Analog Flex Sensor (ADC1) with 10k pull-down to GND
+const int FLEX_PIN  = 34; // Analog Flex Sensor (ADC1) with 10k pull-down
 
 // --- Flex Sensor Config ---
 const bool USE_FLEX_CLICK = false; // Set true once flex sensor + 10k resistor are wired
-const int  FLEX_THRESHOLD = 2100;  // Adjust after checking analogRead(34)
+const int  FLEX_THRESHOLD = 2100;
 
-// --- Cursor Feel & Filtering ---
-const int   DEADZONE     = 450;    // Suppresses hand micro-tremor
-const float SENSITIVITY  = 1150.0; // Higher = calmer, more controllable cursor
-const float EMA_ALPHA    = 0.35;   // Low-pass smoothing (0.1 = heavy smooth, 1.0 = raw)
-const int   AXIS_X_SIGN  = -1;     // Flip between -1 and 1 if Left/Right is inverted
-const int   AXIS_Y_SIGN  = 1;      // Flip between -1 and 1 if Up/Down is inverted
+// --- Cursor Feel & Filtering (tuned for ±500 deg/s gyro scale) ---
+const int   DEADZONE    = 130;   // ~2 deg/s tremor cutoff
+const float SENSITIVITY = 250.0; // Sweet spot: slightly calmer than original 320, reaches all corners
+const float EMA_ALPHA   = 0.50;  // Snappy smoothing without lag
+const int   AXIS_X_SIGN = -1;    // Flip between -1 and 1 if Left/Right is inverted
+const int   AXIS_Y_SIGN = 1;     // Flip between -1 and 1 if Up/Down is inverted
 
-// --- Gesture Thresholds ---
-const long          FLICK_THRESH   = 29500; // Requires intentional snap (~225 deg/s)
+// --- Gesture Thresholds (at ±500 deg/s: 22000 ≈ 335 deg/s intentional snap) ---
+const long          FLICK_THRESH   = 22000;
 const unsigned long DEBOUNCE_MS    = 35;
-const unsigned long BOOT_SETTLE_MS = 400;   // Prevents startup click glitch
+const unsigned long BOOT_SETTLE_MS = 400;
 
 byte mpuAddr = 0;
 long baseGx = 0, baseGy = 0, baseGz = 0;
 float smoothGx = 0, smoothGz = 0;
 unsigned long bootTime = 0, lastFlick = 0, lastCooldown = 0;
 
-// Debounce state
 int stableLeft = 0, lastRawLeft = 0;
 unsigned long lastLeftChange = 0;
 int stableRight = 0, lastRawRight = 0;
 unsigned long lastRightChange = 0;
 
-void readGyro(int16_t &gx, int16_t &gy, int16_t &gz) {
+bool readGyro(int16_t &gx, int16_t &gy, int16_t &gz) {
   Wire.beginTransmission(mpuAddr);
   Wire.write(0x43);
-  Wire.endTransmission(false);
-  Wire.requestFrom(mpuAddr, (uint8_t)6, (uint8_t)true);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(mpuAddr, (uint8_t)6, (uint8_t)true) != 6) return false;
   gx = Wire.read() << 8 | Wire.read();
   gy = Wire.read() << 8 | Wire.read();
   gz = Wire.read() << 8 | Wire.read();
+  return true;
 }
 
 void setup() {
@@ -50,6 +50,7 @@ void setup() {
   pinMode(BTN_RIGHT, INPUT_PULLUP);
 
   Wire.begin(21, 22);
+  Wire.setClock(100000); // 100 kHz for higher noise immunity on long jumpers
   delay(250);
 
   for (byte addr = 0x68; addr <= 0x69; addr++) {
@@ -65,24 +66,43 @@ void setup() {
     return;
   }
 
+  // Wake MPU6050
   Wire.beginTransmission(mpuAddr);
   Wire.write(0x6B);
-  Wire.write(0); // Wake MPU6050
+  Wire.write(0);
   Wire.endTransmission(true);
-  delay(150);
 
-  // Calibrate resting bias (keep hand still for ~0.5s)
+  // Set Gyro Full-Scale Range to ±500 deg/s (0x08 -> 65.5 LSB/deg/s)
+  Wire.beginTransmission(mpuAddr);
+  Wire.write(0x1B);
+  Wire.write(0x08);
+  Wire.endTransmission(true);
+
+  // Enable internal 44 Hz Low-Pass Filter (reduces mechanical vibration)
+  Wire.beginTransmission(mpuAddr);
+  Wire.write(0x1A);
+  Wire.write(0x03);
+  Wire.endTransmission(true);
+
+  Serial.println("CALIBRATING");
+  delay(500); // Gives user half a second to hold hand still
+
   int16_t gx, gy, gz;
+  int validSamples = 0;
   for (int i = 0; i < 250; i++) {
-    readGyro(gx, gy, gz);
-    baseGx += gx;
-    baseGy += gy;
-    baseGz += gz;
+    if (readGyro(gx, gy, gz)) {
+      baseGx += gx;
+      baseGy += gy;
+      baseGz += gz;
+      validSamples++;
+    }
     delay(2);
   }
-  baseGx /= 250;
-  baseGy /= 250;
-  baseGz /= 250;
+  if (validSamples > 0) {
+    baseGx /= validSamples;
+    baseGy /= validSamples;
+    baseGz /= validSamples;
+  }
 
   bootTime = millis();
   Serial.println("READY");
@@ -93,10 +113,10 @@ int applyPrecisionCurve(float rawDelta, int deadzone, float sensitivity, int sig
   if (mag <= deadzone) return 0;
   float effective = mag - deadzone;
   float normalized = effective / sensitivity;
-  // Subtle quadratic boost: slow movements stay ultra-precise, fast sweeps cover screen
-  float curved = normalized * (0.65f + 0.35f * min(normalized / 12.0f, 1.5f));
+  // Precise 1:1 on slow finger moves, accelerates smoothly on wide sweeps to reach edges
+  float curved = normalized * (0.85f + 0.45f * min(normalized / 10.0f, 2.0f));
   int out = (int)round(curved);
-  if (out == 0 && effective > deadzone * 0.5f) out = 1;
+  if (out == 0 && effective > deadzone * 0.4f) out = 1;
   return (rawDelta > 0 ? 1 : -1) * sign * out;
 }
 
@@ -107,7 +127,6 @@ void loop() {
     return;
   }
 
-  // Hardware pause switch active
   if (digitalRead(PAUSE_PIN) == LOW) {
     smoothGx = 0;
     smoothGz = 0;
@@ -117,16 +136,17 @@ void loop() {
   }
 
   int16_t rawGx, rawGy, rawGz;
-  readGyro(rawGx, rawGy, rawGz);
+  if (!readGyro(rawGx, rawGy, rawGz)) {
+    delay(8);
+    return; // Skip dropped I2C frame instead of slamming cursor to corner
+  }
 
   float gx = (float)(rawGx - baseGx);
   float gz = (float)(rawGz - baseGz);
 
-  // Exponential Moving Average (EMA) smoothing
   smoothGx = EMA_ALPHA * gx + (1.0f - EMA_ALPHA) * smoothGx;
   smoothGz = EMA_ALPHA * gz + (1.0f - EMA_ALPHA) * smoothGz;
 
-  // Debounced digital buttons (suppressed during BOOT_SETTLE_MS)
   int rawL = (digitalRead(BTN_LEFT) == LOW) ? 1 : 0;
   if (USE_FLEX_CLICK && analogRead(FLEX_PIN) > FLEX_THRESHOLD) {
     rawL = 1;
@@ -144,8 +164,7 @@ void loop() {
   if (rawR != lastRawRight) { lastRightChange = millis(); lastRawRight = rawR; }
   if ((millis() - lastRightChange) > DEBOUNCE_MS) { stableRight = rawR; }
 
-  // Intentional snap gestures
-  int gesture = 0; // 1=DoubleFlick, 2=SnapLeft, 3=SnapRight
+  int gesture = 0;
   if (stableRight == 1 && (millis() - lastCooldown > 700)) {
     if (gz > FLICK_THRESH)       { gesture = 2; lastCooldown = millis(); }
     else if (gz < -FLICK_THRESH) { gesture = 3; lastCooldown = millis(); }
