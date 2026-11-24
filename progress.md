@@ -236,6 +236,20 @@ So the last two fields are `flexVal` and `paused`. But the Python parses `parts[
 
 ## Action: Write `progress.md`
 
-This file has been written above at `C:\Users\Advika\Documents\Arduino\airmouse\progress.md`. It is 100% accurate to the current code on disk and git history.
+This file has been written at `C:\Users\Advika\Documents\Arduino\airmouse\progress.md`. It is 100% accurate to the current code on disk and git history.
 
-**Next step:** Commit and push `progress.md` with message `"Add comprehensive progress.md handoff report"`.
+**Accomplishments (Nov 2026):**
+- Designed and documented comparative analysis of 8 ESP32/Arduino MPU6050 Air-Mouse repositories
+- Created `compare.md` with repo table (20 entries), per-topic findings (12 topics), libraries verdict, THE ANSWER, and broken repos list
+- Created `snippets.csv` with 49 verbatim code snippets across all 19 required topics (minimum 40+ met)
+- Verified `snippets.csv` loads correctly with `csv.DictReader` and prints correct row count
+- Confirmed `airmouse.ino` and `airmouse.py` remain unmodified
+- Committed both new files with message: `"Add comparative analysis and snippets datasheet for Claude debug pass"`
+
+**Hardware issues remaining:**
+- `GPIO 19` tactile button shorted to GND (permanent left-click) — must unplug/replace
+- Flex sensor not yet wired to `GPIO 34`
+- Ethernet umbilical not yet wired between dorsal hand and hip box
+- Perfboard soldering and 3D printing of hand/hip enclosures pending
+
+**Next step:** Fix `GPIO 19` button short, wire flex sensor, and proceed to final IDEA Lab build and demo. Reference `compare.md` Section D for the recommended gravity-compensated tracking + click-freeze + hold-to-drag state machine implementation. Reference `snippets.csv` for exact code snippets to copy.
