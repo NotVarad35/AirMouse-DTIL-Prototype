@@ -55,7 +55,6 @@ SNAP_RIGHT_KEYS = [VK_LWIN, VK_RIGHT]
 
 # ================================================================
 # Helper: press combo (direct ctypes, no AutoHotkey dependency)
-// ================================================================
 def press_combo(keys):
     for k in keys:
         user32.keybd_event(k, 0, 0, 0)
@@ -66,7 +65,6 @@ def press_combo(keys):
 
 # ================================================================
 # Helper: clamp to int8 range
-// ================================================================
 def clamp8(val):
     return max(-128, min(127, int(val)))
 
@@ -319,7 +317,7 @@ class GravityCompensatedTracker:
 
 # ================================================================
 # Helper: get keyboard state via GetAsyncKeyState (console apps)
-// ================================================================
+# ================================================================
 def keyboard_state_get(vk):
     """Returns True if key is currently held down (rising-edge suitable for one-shot)."""
     return (user32.GetAsyncKeyState(vk) & 0x8000) != 0
@@ -487,9 +485,9 @@ class AirMousePythonEngine:
                 self.last_hotkey_time = now
         
         # F6: Toggle Flex Sensor Left-Click ON/OFF
-        if keyboard_state_get(FLEX_OEM_PERIOD) and (now - self.last_hotkey_time > 0.2):  # F6 not VK_OEM_PERIOD...
-            # Actually let me use a different key; F6 is 0x75
-            pass
+        # (Handled by the click-freeze state machine; F5 toggles the flex sensor read)
+        if keyboard_state_get(0x75):  # F5 already handles flex toggle
+            pass  # F6 concept removed - flex click integrated into state machine
         
         # Let me re-map hotkeys properly. I'll define them clearly:
         
