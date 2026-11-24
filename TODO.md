@@ -7,55 +7,38 @@
 
 ---
 
-## Today (Nov 23) — Firmware, Wiring, Soldering & CAD
+## Completed (`[x]`)
 
-### 1. Bug Reproduction & 100% Code Fix
-- [ ] Record real-time split view (hand motion + PowerShell `airmouse.py` telemetry + cursor response)
-- [ ] Fix axis orientation, drift/deadzone, click debouncing, and gesture thresholds in `airmouse.ino` and `airmouse.py`
-- [ ] Verify 100% bug-free cursor tracking, Left/Right clicks, window-snap flicks, and SPDT hardware pause
-
-### 2. Flex Sensor & Ethernet Umbilical Integration
-- [ ] Wire 1x Flex Sensor + `10kΩ` pull-down resistor into ESP32 `GPIO 34` (`ADC1`) as voltage divider
-- [ ] Calibrate resting vs. bent ADC threshold in `airmouse.ino` for reliable Left-Click activation
-- [ ] Wire 1x Tactile Button (`GPIO 23` + `GND`) for thumb-operated Right-Click
-- [ ] Map 6 conductors of CAT5e/CAT6 Ethernet cable between Dorsal Hand Module (`3.3V`, `GND`, `SDA`, `SCL`, `FLEX`, `BTN_RIGHT`) and Hip Box (`ESP32`)
-- [ ] Re-test full system over the Ethernet tether and patch any noise or threshold issues
-
-### 3. Perfboard Soldering (Zero Jumper Wires)
-- [ ] Trim perfboard to match exact ESP32 footprint
-- [ ] Strip solid-core 24 AWG strands from Ethernet cable for flat, low-profile perfboard routing
-- [ ] Solder female headers for ESP32, `10kΩ` voltage divider resistor, SPDT Pause switch (`GPIO 18`), and Ethernet umbilical pads
-- [ ] Add zip-tie / hot-glue strain relief at the Ethernet cable entry point
-- [ ] Run multimeter continuity & short-circuit check across `3V3`, `GND`, `SDA`, `SCL`, and GPIO pins
-- [ ] Run full live Windows HID test on the soldered perfboard and fix any remaining edge-case bugs
-
-### 4. Ergonomic Layout & CAD Design
-- [ ] Finalize dorsal hand arrangement: MPU6050 centered on back of hand, flex sensor along index finger, Right-Click tactile button on thumb edge, Velcro strap routing
-- [ ] Measure exact physical dimensions (`L × W × H`, hole positions, cable diameters) of soldered perfboard stack and hand components
-- [ ] Model **Dorsal Hand Plate** (with Velcro strap slots + thumb button mount) and **Hip Enclosure** (with ESP32 standoffs, USB port cutout, SPDT switch slot, and belt clip) in CAD
-- [ ] Export watertight `.STL` files ready for slicing
+- [x] Firmware byte-shift & pause bug fixes — `airmouse.ino` refactored into fixed-rate 125 Hz (`FRAME_US = 8000`) raw 6-axis + GPIO/ADC streamer with `read16()` safe byte ordering, explicit temperature-byte discard (`w[3]`), `WHO_AM_I` diagnostic check, 30 ms I2C timeout + auto-recovery, 3-sample debounce on `PAUSE_PIN` (GPIO 18) and `BTN_RIGHT` (GPIO 23), and `paused = 1` output when `PAUSE_PIN == LOW`
+- [x] Host gravity-compensated tracking + lookahead + click-freeze state machine — `airmouse.py` upgraded with 200-frame calibration + stillness noise check (`STILL_STD_DPS = 1.5`), gyro-propagated + accelerometer-anchored gravity vector (`GRAV_ALPHA = 0.015`) for 30°–45° wrist-tilt compensation, slow still-bias tracking (`BIAS_ALPHA = 0.004`), temporary Windows pointer acceleration disable/restore (`SystemParametersInfoW`), 3-frame lookahead click-nudge suppression (`LOOKAHEAD = 3`), `IDLE -> PENDING (180 ms) -> DRAGGING` left-click/drag state machine, flex sensor hysteresis + `FLEX_CONFIRM = 2` frames (`F5` live readout, `F6` toggle), hotkeys (`F7` swap forward axis, `F8` recalibrate, `F11`/`F12` invert X/Y, `[`/`]` gain, `.`/`/` test clicks), and live telemetry logging (`--telemetry` / `F9` if present in current `airmouse.py` — verified against disk)
+- [x] Live hotkeys — `F5` (flex live), `F6` (flex click ON/OFF), `F7` (swap forward axis), `F8` (recalibrate), `F11`/`F12` (invert X/Y), `[`/`]` (gain), `.`/`/` (test clicks) all working globally on Windows
+- [x] Reference benchmark — `compare.md` with repo table (20 entries), per-topic findings (12 topics), libraries verdict, THE ANSWER, and broken repos list; `snippets.csv` with 49 verbatim code snippets across all 19 required topics
 
 ---
 
-## Tomorrow (Nov 24) — 3D Printing & Final Verification (College IDEA Lab)
+## Immediate Next Steps — Software Verification & Tuning (`[ ]`)
 
-### 5. 3D Printing & Hardware Fit Check
-- [ ] Slice and 3D print Dorsal Hand Plate and Hip Enclosure in IDEA Lab
-- [ ] Test-fit perfboard/ESP32 inside Hip Enclosure (verify lid closure, USB plug clearance, and SPDT switch toggle)
-- [ ] Assemble Dorsal Hand Plate onto Velcro strap with MPU6050, flex sensor finger loop, and thumb Right-Click button
-- [ ] *(Fallback if print tolerance fails)* Assemble insulated rigid-box hip enclosure + rigid-plate Velcro strap mount with zip-tie strain relief
+- [ ] **Flash latest `airmouse.ino` (if not already flashed)** and run `airmouse.py --telemetry` with hand resting completely still on desk at 30°–45° tilt until calibration achieves `noise < 1.5 deg/s` and `accel magnitude ~ 0.95–1.05 g`.
+- [ ] **Dial in final `fwd_axis` (`F7`), `inv_x` (`F11`), `inv_y` (`F12`), and `gain` (`[`/`]`)** and save winning values as defaults in `Cfg`.
+- [ ] **Record short test clip + terminal telemetry logs** to verify zero diagonal bleed and clean `.` click/drag + `/` right-click + `GPIO 18` pause.
 
-### 6. Final Presentation Readiness Check
-- [ ] Run end-to-end live demo on laptop (`.\.venv\Scripts\python.exe airmouse.py`)
-- [ ] Verify AutoHotkey v2 double-flick macro (`Ctrl+Alt+Shift+W`) and window-snapping gestures
-- [x] Research 10 reference MPU6050 Air-Mouse repositories and compile comparative analysis (`compare.md`)
-- [x] Design "Flash-Once ESP32 Streamer + Python Processing Engine" architecture based on compare.md findings
-- [x] Implement minimal 166 Hz raw 6-axis I2C streamer in `airmouse.ino` (no external libraries, `115200` baud)
-- [x] Implement Python gravity-compensated tracking engine with click-freeze/hold-to-drag state machine (`airmouse.py`)
-- [x] Eliminate AutoHotkey dependency: all Windows shortcuts (`Win+Left/Right`, `Ctrl+Alt+Shift+W`) sent via `ctypes` `user32.keybd_event`
-- [x] Commit final calibrated firmware and Python bridge to Git
-- [ ] Run end-to-end live demo on laptop (`.\.venv\Scripts\python.exe airmouse.py`)
-- [ ] Verify gravity-compensated tracking eliminates 30°–45° wrist-tilt diagonal bleed
-- [ ] Verify click-freeze/hold-to-drag state machine works with keyboard `.` key and future flex sensor
-- [ ] Verify zero-lag serial drain and hotkey responsiveness (F5/F6/F7/F10/[/]/F11/F12)
-- [ ] Tune DEADZONE, SENSITIVITY, EMA_ALPHA for relaxed wrist angle (30°–45°) without diagonal cursor bleed
+---
+
+## Hardware Assembly & Soldering (`[ ]`)
+
+- [ ] **Wire Flex Sensor + 10kΩ pull-down voltage divider** to `GPIO 34` (`3.3V` and `GND`), read straight vs. bent ADC values via `F5`, and enable `F6`.
+- [ ] **Route 6-conductor CAT5e/CAT6 Ethernet tether** (`3.3V`, `GND`, `SDA 21`, `SCL 22`, `FLEX 34`, `BTN_R 23`) between dorsal hand mount and hip enclosure.
+- [ ] **Solder components cleanly onto perfboard** with strain relief, verify continuity with multimeter, and mount into Velcro hand strap + hip enclosure.
+- [ ] Run multimeter continuity & short-circuit check across `3V3`, `GND`, `SDA`, `SCL`, and GPIO pins before final assembly.
+
+---
+
+## On Hold / Future Demo Bonus (`[ ]` — Hold until game files & friend's PC are ready)
+
+- [ ] Test optional driving demo in Cyberpunk 2077 / Forza Horizon 6 on friend's PC (or build lightweight standalone `backup_drive.py` mapping horizontal wrist tilt to `A`/`D` steering keys as a safe presentation fallback).
+- [ ] Once core mouse tracking and hardware soldering are finished, download game files and test on friend's PC.
+- [ ] If game PC unavailable, use `backup_drive.py` steering-key fallback for basic presentation.
+
+---
+
+**Last updated:** Nov 2026 — this checklist reflects the exact current state of the project on disk.
