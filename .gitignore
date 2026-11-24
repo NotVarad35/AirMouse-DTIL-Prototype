@@ -14,3 +14,6 @@ build/
 .DS_Store
 Thumbs.db
 .vscode/
+
+# Research repos (third-party reference clones - never stage)
+research_repos/
