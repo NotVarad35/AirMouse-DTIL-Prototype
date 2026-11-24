@@ -21,6 +21,8 @@ import serial, serial.tools.list_ports
 user32 = ctypes.windll.user32
 MOVE, LDOWN, LUP, RDOWN, RUP = 0x0001, 0x0002, 0x0004, 0x0008, 0x0010
 VK_PERIOD, VK_SLASH, VK_LBR, VK_RBR = 0xBE, 0xBF, 0xDB, 0xDD
+VK_F1 = 0x70
+VK_F2 = 0x71
 VK_F5, VK_F6, VK_F7, VK_F8, VK_F11, VK_F12 = 0x74, 0x75, 0x76, 0x77, 0x7A, 0x7B
 VK_F9 = 0x78
 
@@ -30,12 +32,12 @@ DEFAULT_DT = 0.008         # firmware frame period (125 Hz); measured again at c
 
 DEADZONE_DPS = 2.0         # rates below this (deg/s) are ignored
 EMA_ALPHA = 0.45           # gyro low-pass: y += alpha * (x - y)
-GRAV_ALPHA = 0.015         # accel pull on the gravity estimate (gyro propagates it between pulls)
+GRAV_ALPHA = 0.025         # accel pull on the gravity estimate (gyro propagates it between pulls)
 BIAS_ALPHA = 0.004         # slow gyro-bias tracking while the hand is still
 BIAS_STILL_DPS = 2.5       # "still" = all smoothed rates below this ...
 BIAS_STILL_S = 0.5         # ... for this long
 HOLD_S = 0.18              # press longer than this = hold/drag; shorter = click
-LOOKAHEAD = 3              # frames of cursor motion held back so a click can discard the nudge before it
+LOOKAHEAD = 2              # frames of cursor motion held back so a click can discard the nudge before it
 TEL_INTERVAL = 0.20       # seconds between telemetry records (5 per second)
 RESUME_HOLD_S = 0.3        # cursor frozen this long after the pause switch is released
 MAX_STEP = 300             # safety clamp on pixels per batch
@@ -51,7 +53,7 @@ CAL_TRIES = 8              # calibration windows (~1.6 s each) before giving up
 
 
 class Cfg:
-    gain = 20.0            # pixels per degree of rotation
+    gain = 8.0            # pixels per degree of
     inv_x = False          # F11
     inv_y = False          # F12
     fwd_axis = 1           # F7: sensor axis that points along the fingers (1 = Y, 0 = X)
@@ -155,6 +157,7 @@ class Engine:
         self.dt = DEFAULT_DT
         self.bias = [0.0, 0.0, 0.0]          # raw gyro counts
         self.grav = [0.0, 0.0, 1.0]          # unit vector, sensor frame, points UP
+        self.deadzone = DEADZONE_DPS
         self.sm = [0.0, 0.0, 0.0]            # smoothed gyro, deg/s
         self.remx = self.remy = 0.0
         self.pipe = deque()
@@ -258,6 +261,7 @@ class Engine:
             return False
 
         self.bias = mean
+        self.deadzone = max(DEADZONE_DPS, min(6.0, 2.5 * max(std)))
         a = [sum(x[i] for x in accs) / n / ACC_LSB for i in range(3)]
         mag = math.sqrt(dot(a, a))
         g = norm3(a)
@@ -349,6 +353,7 @@ class Engine:
             self.reset_motion()
             return 0, 0
         a = [ax / ACC_LSB, ay / ACC_LSB, az / ACC_LSB]
+        w_mag = math.sqrt(dot(w, w))
         mag = math.sqrt(dot(a, a))
         if self.was_paused:
             self.was_paused = False
@@ -366,7 +371,7 @@ class Engine:
         wr = [math.radians(x) for x in w]
         c = cross(wr, self.grav)
         g = [self.grav[i] - c[i] * self.dt for i in range(3)]
-        if 0.9 < mag < 1.1:
+        if 0.94 < mag < 1.06 and w_mag < 25.0:
             for i in range(3):
                 g[i] += GRAV_ALPHA * (a[i] / mag - g[i])
         self.grav = norm3(g) or self.grav
@@ -410,8 +415,8 @@ class Engine:
             m = abs(o)
             if m < DEADZONE_DPS:
                 return 0.0
-            m -= DEADZONE_DPS
-            return math.copysign(m * (1.0 + min(m / 150.0, 1.0)), o)   # up to 2x for fast moves
+            m -= self.deadzone
+            return math.copysign(m * (1.0 + min(m / 200.0, 0.5)), o)   # up to 1.5x for fast moves
 
         mx = shape(om_x) * Cfg.gain * self.dt
         my = shape(om_y) * Cfg.gain * self.dt
@@ -514,17 +519,23 @@ class Engine:
             Cfg.telemetry = not Cfg.telemetry
             self.sum_dx = self.sum_dy = self.sum_n = 0
             print(f"\n[TELEMETRY] {'ON  (3 lines every %.2f s | frz: P=pause C=click-pending R=right-hold S=resume-hold, - = moving)' % TEL_INTERVAL if Cfg.telemetry else 'OFF'}")
-        if e.hit(VK_F11):
+        if e.hit(VK_F1) or e.hit(VK_F11):
             Cfg.inv_x = not Cfg.inv_x
             print(f"\n[INVERT X] {Cfg.inv_x}")
-        if e.hit(VK_F12):
+        if e.hit(VK_F2) or e.hit(VK_F12):
             Cfg.inv_y = not Cfg.inv_y
             print(f"\n[INVERT Y] {Cfg.inv_y}")
         if e.hit(VK_LBR):
-            Cfg.gain = max(3.0, Cfg.gain - 2.0)
+            if Cfg.gain <= 12.0:
+                Cfg.gain = max(3.0, Cfg.gain - 1.0)
+            else:
+                Cfg.gain = max(3.0, Cfg.gain - 2.0)
             print(f"\n[GAIN] {Cfg.gain:.0f} px/deg")
         if e.hit(VK_RBR):
-            Cfg.gain = min(120.0, Cfg.gain + 2.0)
+            if Cfg.gain >= 12.0:
+                Cfg.gain = min(120.0, Cfg.gain + 2.0)
+            else:
+                Cfg.gain = min(120.0, Cfg.gain + 1.0)
             print(f"\n[GAIN] {Cfg.gain:.0f} px/deg")
         if e.hit(VK_F8):
             self.release_all()
