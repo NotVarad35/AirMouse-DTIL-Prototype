@@ -48,4 +48,14 @@
 ### 6. Final Presentation Readiness Check
 - [ ] Run end-to-end live demo on laptop (`.\.venv\Scripts\python.exe airmouse.py`)
 - [ ] Verify AutoHotkey v2 double-flick macro (`Ctrl+Alt+Shift+W`) and window-snapping gestures
-- [ ] Commit final calibrated firmware and Python bridge to Git
+- [x] Research 10 reference MPU6050 Air-Mouse repositories and compile comparative analysis (`compare.md`)
+- [x] Design "Flash-Once ESP32 Streamer + Python Processing Engine" architecture based on compare.md findings
+- [x] Implement minimal 166 Hz raw 6-axis I2C streamer in `airmouse.ino` (no external libraries, `115200` baud)
+- [x] Implement Python gravity-compensated tracking engine with click-freeze/hold-to-drag state machine (`airmouse.py`)
+- [x] Eliminate AutoHotkey dependency: all Windows shortcuts (`Win+Left/Right`, `Ctrl+Alt+Shift+W`) sent via `ctypes` `user32.keybd_event`
+- [x] Commit final calibrated firmware and Python bridge to Git
+- [ ] Run end-to-end live demo on laptop (`.\.venv\Scripts\python.exe airmouse.py`)
+- [ ] Verify gravity-compensated tracking eliminates 30°–45° wrist-tilt diagonal bleed
+- [ ] Verify click-freeze/hold-to-drag state machine works with keyboard `.` key and future flex sensor
+- [ ] Verify zero-lag serial drain and hotkey responsiveness (F5/F6/F7/F10/[/]/F11/F12)
+- [ ] Tune DEADZONE, SENSITIVITY, EMA_ALPHA for relaxed wrist angle (30°–45°) without diagonal cursor bleed
