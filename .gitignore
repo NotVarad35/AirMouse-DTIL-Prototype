@@ -17,3 +17,4 @@ Thumbs.db
 
 # Research repos (third-party reference clones - never stage)
 research_repos/
+bycla/clone_repos.ps1
