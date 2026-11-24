@@ -3,11 +3,14 @@
 ESP32 streams (115200 baud):  ax,ay,az,gx,gy,gz,flex,btnR,paused
   gyro  +-500 dps -> 65.5 LSB/dps      accel +-2 g -> 16384 LSB/g
 
-Run:   python airmouse.py --port COM5          (add --debug to print a live status line)
+Run:   python airmouse.py --port COM5          (--debug = live status line, --dry = test without moving the real cursor)
+       -t/--telemetry = live variables (F9 toggles), --log FILE = save them too
+       options: --fwd x|y  --gain N  --invx  --invy   (on exit it prints the command that restores your tuning)
 
 Keys (work globally, click the terminal first so F5 etc. don't hit another app):
   F5  live flex value on/off      F6  flex click ON/OFF      F7  swap forward axis (Y <-> X)
   F8  recalibrate (hold still)    F11 invert X               F12 invert Y
+  F9  live telemetry on/off
   [ ] sensitivity down/up         .   left click / hold-drag (test)   /  right click / hold (test)
 Hardware: pause switch GPIO18 (freezes cursor, releases clicks), right button GPIO23, flex GPIO34.
 """
@@ -19,6 +22,7 @@ user32 = ctypes.windll.user32
 MOVE, LDOWN, LUP, RDOWN, RUP = 0x0001, 0x0002, 0x0004, 0x0008, 0x0010
 VK_PERIOD, VK_SLASH, VK_LBR, VK_RBR = 0xBE, 0xBF, 0xDB, 0xDD
 VK_F5, VK_F6, VK_F7, VK_F8, VK_F11, VK_F12 = 0x74, 0x75, 0x76, 0x77, 0x7A, 0x7B
+VK_F9 = 0x78
 
 GYRO_LSB = 65.5            # LSB per deg/s at +-500 dps (GYRO_CONFIG = 0x08)
 ACC_LSB = 16384.0          # LSB per g at +-2 g
@@ -32,10 +36,18 @@ BIAS_STILL_DPS = 2.5       # "still" = all smoothed rates below this ...
 BIAS_STILL_S = 0.5         # ... for this long
 HOLD_S = 0.18              # press longer than this = hold/drag; shorter = click
 LOOKAHEAD = 3              # frames of cursor motion held back so a click can discard the nudge before it
+TEL_INTERVAL = 0.20       # seconds between telemetry records (5 per second)
 RESUME_HOLD_S = 0.3        # cursor frozen this long after the pause switch is released
 MAX_STEP = 300             # safety clamp on pixels per batch
 FLEX_CONFIRM = 2           # consecutive frames needed to switch the flex click on/off
-STILL_STD_DPS = 1.5        # calibration rejected if gyro noise is above this (hand moved)
+FLEX_MIN_ON = 300          # ADC counts away from the relaxed value that count as a click (OFF = half of this).
+                           # Use F5 and bend fully: if the delta only reaches ~500, lower this to ~200.
+FLEX_R_DIV = 10000.0       # your pull-down resistor (ohms)
+FLEX_R_FLAT = 25000.0      # typical flat resistance, taken from the roboattic guide (check with F5)
+FLEX_R_BENT = 100000.0     # typical resistance at 90 deg, same source
+STILL_STD_DPS = 3.0        # calibration rejected if gyro noise is above this (hand moved)
+MAX_BIAS_DPS = 20.0        # MPU6050 zero-rate offset is within +-20 deg/s; more than that = bad calibration
+CAL_TRIES = 8              # calibration windows (~1.6 s each) before giving up
 
 
 class Cfg:
@@ -45,6 +57,7 @@ class Cfg:
     fwd_axis = 1           # F7: sensor axis that points along the fingers (1 = Y, 0 = X)
     use_flex = False       # F6
     show_flex = False      # F5
+    telemetry = False      # F9 / --telemetry
 
 
 def down(vk):
@@ -75,6 +88,18 @@ def dot(a, b):
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 
 
+def flex_estimate(adc):
+    """ADC counts -> (approx. flex resistance in ohms, approx. bend in deg). Same maths as the roboattic guide
+    (R = Rdiv * (Vcc/V - 1), angle linear between flat and 90 deg) but with the ESP32's 12-bit ADC (4095, not 1023).
+    The result is only an estimate: it assumes typical flex-sensor values and the ESP32 ADC is not perfectly linear."""
+    v = adc * 3.3 / 4095.0
+    if v < 0.02:
+        return None, None
+    r = FLEX_R_DIV * (3.3 / v - 1.0)
+    ang = (r - FLEX_R_FLAT) / (FLEX_R_BENT - FLEX_R_FLAT) * 90.0
+    return r, max(0.0, min(90.0, ang))
+
+
 def parse(line):
     p = line.split(",")
     if len(p) != 9:
@@ -83,6 +108,21 @@ def parse(line):
         return [int(x) for x in p]
     except ValueError:
         return None
+
+
+class DryUser32:
+    """--dry: same keyboard reads, but the mouse is never moved or clicked."""
+    def __init__(self, real):
+        self.real = real
+
+    def mouse_event(self, *a):
+        pass
+
+    def GetAsyncKeyState(self, vk):
+        return self.real.GetAsyncKeyState(vk)
+
+    def SystemParametersInfoW(self, *a):
+        return 0
 
 
 def disable_pointer_accel():
@@ -138,6 +178,16 @@ class Engine:
         self.last_rx = time.monotonic()
         self.dbg_t = 0.0
         self.last_dbg = ""
+        # telemetry scratch values (updated every frame, printed at ~7 Hz)
+        self.cur_f = [0] * 9
+        self.mag = 0.0
+        self.om_h = self.om_v = 0.0
+        self.frz = "-"
+        self.sum_dx = self.sum_dy = 0
+        self.sum_n = 0
+        self.t_start = time.monotonic()
+        self.tel_t = 0.0
+        self.tel_file = None
 
     # ---------- serial ----------
     def frames(self):
@@ -163,8 +213,8 @@ class Engine:
         return out
 
     # ---------- calibration ----------
-    def calibrate(self, n_frames=200, tries=3, fatal=True):
-        print("\nCALIBRATING: put the hand in your RELAXED working pose (30-45 deg tilt) and keep it STILL for ~3 s...")
+    def calibrate(self, n_frames=200, tries=CAL_TRIES, fatal=True):
+        print("CALIBRATING NOW - keep the hand perfectly STILL in your relaxed pose (about 2 s)...")
         for attempt in range(tries):
             self.ser.reset_input_buffer()
             self.buf = b""
@@ -194,11 +244,18 @@ class Engine:
             n = len(gs)
             mean = [sum(g[i] for g in gs) / n for i in range(3)]
             std = [math.sqrt(sum((g[i] - mean[i]) ** 2 for g in gs) / n) / GYRO_LSB for i in range(3)]
-            if max(std) > STILL_STD_DPS and attempt < tries - 1:
-                print(f"   hand moved during calibration (noise {max(std):.2f} deg/s, need < {STILL_STD_DPS}). "
-                      f"Hold still - retrying ({attempt + 2}/{tries})...")
+            worst_bias = max(abs(m) for m in mean) / GYRO_LSB
+            if max(std) > STILL_STD_DPS or worst_bias > MAX_BIAS_DPS:
+                print(f"   NOT still enough (gyro noise {max(std):.1f} deg/s, need < {STILL_STD_DPS}; "
+                      f"offset {worst_bias:.1f} deg/s, need < {MAX_BIAS_DPS:.0f}). Hold still - try {attempt + 2}/{tries}...")
                 continue
             break
+        else:
+            print("!! Could not get a still window. If the sensor is resting on a table and this still fails, "
+                  "it is wiring/noise: run  python check_serial.py --port COMx  and send me its output.")
+            if fatal:
+                sys.exit(1)
+            return False
 
         self.bias = mean
         a = [sum(x[i] for x in accs) / n / ACC_LSB for i in range(3)]
@@ -214,7 +271,7 @@ class Engine:
         fm = sum(flexes) / n
         p2p = max(flexes) - min(flexes)
         self.flex_base = fm
-        self.flex_on_thr = max(300.0, 3.0 * p2p)
+        self.flex_on_thr = max(float(FLEX_MIN_ON), 3.0 * p2p)
         self.flex_off_thr = self.flex_on_thr / 2.0
         self.flex_ok = 30 < fm < 4060 and p2p < 200
         self.reset_motion()
@@ -225,12 +282,24 @@ class Engine:
               f"| noise {max(std):.2f} deg/s")
         print(f"    accel magnitude {mag:.2f} g (should be 0.95-1.05) | resting tilt of sensor Z from vertical: {tilt:.0f} deg")
         if not 0.9 < mag < 1.1:
-            print("    !! accel magnitude is not ~1 g: re-flash the new airmouse.ino (old one mis-read the bytes)")
+            print("    !! accel magnitude is not ~1 g even though the hand was still: check wiring, or the sensor range")
         if not self.flex_ok:
             print(f"    flex: reads {fm:.0f} (noise {p2p}) -> sensor looks unwired/noisy, flex click will be unreliable")
         else:
-            print(f"    flex: relaxed value {fm:.0f}; click ON when it moves > {self.flex_on_thr:.0f}, OFF when < {self.flex_off_thr:.0f} from that")
+            r, ang = flex_estimate(fm)
+            print(f"    flex: relaxed value {fm:.0f} (~{r / 1000:.0f}k, ~{ang:.0f} deg bend); click ON when it moves > {self.flex_on_thr:.0f}, OFF when < {self.flex_off_thr:.0f} from that")
         return True
+
+    def countdown(self, secs=3):
+        print(f"\nGet into your RELAXED working pose (30-45 deg tilt), then do not move. Calibrating in {secs} s...")
+        for i in range(secs, 0, -1):
+            print(f"   {i}...", flush=True)
+            time.sleep(1.0)
+
+    def settings_str(self):
+        port = getattr(self.ser, "port", None) or "COMx"
+        return (f"python airmouse.py --port {port} --fwd {'y' if Cfg.fwd_axis else 'x'} --gain {Cfg.gain:.0f}"
+                + (" --invx" if Cfg.inv_x else "") + (" --invy" if Cfg.inv_y else ""))
 
     def reset_motion(self):
         self.sm = [0.0, 0.0, 0.0]
@@ -259,9 +328,21 @@ class Engine:
 
     # ---------- per frame ----------
     def process(self, f, now):
+        self.cur_f = f
+        dx, dy = self._process(f, now)
+        self.sum_dx += dx
+        self.sum_dy += dy
+        self.sum_n += 1
+        return dx, dy
+
+    def _process(self, f, now):
         ax, ay, az, gx, gy, gz, flex, btn_r, paused = f
         self.last_flex = flex
+        self.om_h = self.om_v = 0.0
+        self.mag = math.sqrt((ax / ACC_LSB) ** 2 + (ay / ACC_LSB) ** 2 + (az / ACC_LSB) ** 2)
+        self.frz = "-"
         if paused:
+            self.frz = "P"
             if not self.was_paused:
                 self.release_all()
             self.was_paused = True
@@ -306,6 +387,7 @@ class Engine:
         right = norm3(cross(fwd, self.grav)) or [1.0, 0.0, 0.0]
         om_h = dot(self.sm, self.grav)
         om_v = dot(self.sm, right)
+        self.om_h, self.om_v = om_h, om_v
         om_x = -om_h          # sweep right -> cursor right
         om_y = -om_v          # nod up -> cursor up
         if Cfg.inv_x:
@@ -319,6 +401,7 @@ class Engine:
                   or (self.right_held and now - self.right_t < HOLD_S)
                   or now < self.resume_until)
         if frozen:
+            self.frz = ("C" if self.left_state == "PENDING" else "R" if (self.right_held and now - self.right_t < HOLD_S) else "S")
             self.remx = self.remy = 0.0
             self.flush_pipe()
             return 0, 0
@@ -340,13 +423,36 @@ class Engine:
         dx, dy = math.trunc(self.remx), math.trunc(self.remy)
         self.remx -= dx
         self.remy -= dy
-        if self.debug and now - self.dbg_t > 0.25:
+        if self.debug and not Cfg.telemetry and now - self.dbg_t > 0.25:
             self.dbg_t = now
             self.last_dbg = (f"rate={1 / self.dt:.0f}Hz om_h={om_h:+6.1f} om_v={om_v:+6.1f} dps | "
                              f"grav=({self.grav[0]:+.2f},{self.grav[1]:+.2f},{self.grav[2]:+.2f}) | "
-                             f"flex={flex} on={int(self.flex_on)} | L={self.left_state} R={int(self.right_held)}")
+                             f"flex={flex} on={int(self.flex_on)} | L={self.left_state} R={int(self.right_held)} | move=({dx:+d},{dy:+d})")
             print(self.last_dbg)
         return dx, dy
+
+    def telemetry(self, now):
+        """One record = 3 short lines (each <= 118 chars, so a 120-column terminal never wraps them):
+        S = sensor values, M = gravity / rates / output, I = settings, inputs and states."""
+        ax, ay, az, gx, gy, gz, flex, btn_r, paused = self.cur_f
+        b = [x / GYRO_LSB for x in self.bias]
+        sm = self.sm
+        t = f"{now - self.t_start:5.1f}s"
+        l1 = (f"[{t} S] a=({ax:6d},{ay:6d},{az:6d}) g=({gx:6d},{gy:6d},{gz:6d}) |a|={self.mag:4.2f} "
+              f"bias=({b[0]:+5.1f},{b[1]:+5.1f},{b[2]:+5.1f}) sm=({sm[0]:+5.1f},{sm[1]:+5.1f},{sm[2]:+5.1f})")
+        l2 = (f"[{t} M] grav=({self.grav[0]:+.2f},{self.grav[1]:+.2f},{self.grav[2]:+.2f}) "
+              f"om_h={self.om_h:+6.1f} om_v={self.om_v:+6.1f} | dx={self.sum_dx:+4d} dy={self.sum_dy:+4d} "
+              f"remx={self.remx:+.2f} remy={self.remy:+.2f} n={max(1, self.sum_n)}")
+        l3 = (f"[{t} I] gain={Cfg.gain:.0f} fwd={'Y' if Cfg.fwd_axis else 'X'} inv_x={int(Cfg.inv_x)} inv_y={int(Cfg.inv_y)} | "
+              f"flex={flex} flex_on={int(self.flex_on)} btn_r={btn_r} paused={paused} | "
+              f"left={self.left_state} down={int(self.left_down)} rheld={int(self.right_held)} frz={self.frz}")
+        self.sum_dx = self.sum_dy = 0
+        self.sum_n = 0
+        text = l1 + "\n" + l2 + "\n" + l3
+        print(text)
+        if self.tel_file:
+            self.tel_file.write(text + "\n")
+            self.tel_file.flush()
 
     def update_flex(self, flex):
         if flex <= 5 or flex >= 4090 or not self.flex_ok:      # open/shorted/noisy wire never counts as a click
@@ -404,6 +510,10 @@ class Engine:
         if e.hit(VK_F7):
             Cfg.fwd_axis = 1 - Cfg.fwd_axis
             print(f"\n[FWD AXIS] sensor {'Y' if Cfg.fwd_axis else 'X'} points along the fingers")
+        if e.hit(VK_F9):
+            Cfg.telemetry = not Cfg.telemetry
+            self.sum_dx = self.sum_dy = self.sum_n = 0
+            print(f"\n[TELEMETRY] {'ON  (3 lines every %.2f s | frz: P=pause C=click-pending R=right-hold S=resume-hold, - = moving)' % TEL_INTERVAL if Cfg.telemetry else 'OFF'}")
         if e.hit(VK_F11):
             Cfg.inv_x = not Cfg.inv_x
             print(f"\n[INVERT X] {Cfg.inv_x}")
@@ -418,13 +528,14 @@ class Engine:
             print(f"\n[GAIN] {Cfg.gain:.0f} px/deg")
         if e.hit(VK_F8):
             self.release_all()
-            print("\nRecalibrating in 1.5 s - get into your relaxed pose and hold still...")
-            time.sleep(1.5)
+            self.countdown(3)
             self.calibrate(fatal=False)
 
     def run(self):
+        self.countdown(3)
         self.calibrate()
-        print("RUNNING.  F5 flex live | F6 flex click | F7 swap axis | F8 recal | F11/F12 invert X/Y | [ ] sensitivity | Ctrl+C exit")
+        self.t_start = time.monotonic()
+        print("RUNNING.  F5 flex live | F6 flex click | F7 swap axis | F8 recal | F9 telemetry | F11/F12 invert X/Y | [ ] sensitivity | Ctrl+C exit")
         last_flex_print = 0.0
         no_data_shown = False
         try:
@@ -448,11 +559,16 @@ class Engine:
                 else:
                     no_data_shown = False
                 self.hotkeys()
-                if Cfg.show_flex and now - last_flex_print > 0.2:
+                if Cfg.telemetry and now - self.tel_t >= TEL_INTERVAL:
+                    self.tel_t = now
+                    self.telemetry(now)
+                if Cfg.show_flex and not Cfg.telemetry and now - last_flex_print > 0.2:
                     last_flex_print = now
                     d = abs(self.last_flex - self.flex_base)
-                    print(f"\rflex={self.last_flex:4d}  relaxed={self.flex_base:4.0f}  delta={d:4.0f}  "
-                          f"ON>{self.flex_on_thr:.0f} OFF<{self.flex_off_thr:.0f}  click={'YES' if self.flex_on else 'no '}   ",
+                    r, ang = flex_estimate(self.last_flex)
+                    est = f"~{r / 1000:5.1f}k ~{ang:3.0f}deg" if r is not None else "open/0V   "
+                    print(f"\rflex={self.last_flex:4d} relaxed={self.flex_base:4.0f} delta={d:4.0f} "
+                          f"ON>{self.flex_on_thr:.0f} OFF<{self.flex_off_thr:.0f} click={'YES' if self.flex_on else 'no '} | {est}   ",
                           end="", flush=True)
                 time.sleep(0.002)
         except KeyboardInterrupt:
@@ -461,6 +577,7 @@ class Engine:
             print(f"\n!! serial error: {e}")
         finally:
             self.release_all()
+            print("\nYour tuned settings - run this next time to start with them:\n  " + self.settings_str())
             try:
                 self.ser.close()
             except Exception:
@@ -488,13 +605,36 @@ def main():
     ap.add_argument("-b", "--baud", type=int, default=115200)
     ap.add_argument("--debug", action="store_true", help="print a status line 4x per second")
     ap.add_argument("--keep-accel", action="store_true", help="do not touch Windows pointer acceleration")
+    ap.add_argument("-t", "--telemetry", action="store_true", help="print live variables (3 lines, 5x per second); F9 toggles it")
+    ap.add_argument("--log", metavar="FILE", help="also write the telemetry lines to FILE (implies --telemetry)")
+    ap.add_argument("--fwd", choices=["x", "y"], default="y", help="sensor axis that points along the fingers (F7 swaps it live)")
+    ap.add_argument("--gain", type=float, default=Cfg.gain, help="pixels per degree (the [ and ] keys change it live)")
+    ap.add_argument("--invx", action="store_true", help="invert X (F11)")
+    ap.add_argument("--invy", action="store_true", help="invert Y (F12)")
+    ap.add_argument("--dry", action="store_true", help="test run: read everything, but never move or click the real mouse")
     a = ap.parse_args()
+    Cfg.fwd_axis = 1 if a.fwd == "y" else 0
+    Cfg.telemetry = a.telemetry or bool(a.log)
+    Cfg.gain = a.gain
+    Cfg.inv_x, Cfg.inv_y = a.invx, a.invy
+    global user32
+    if a.dry:
+        user32 = DryUser32(user32)
+        a.debug = True
+        print("DRY RUN: the cursor will NOT move. Watch om_h / om_v / move=(dx,dy) while you move your hand.")
     ser = serial.Serial(find_port(a.port), a.baud, timeout=0)
     print("Port open. Waiting 2.5 s for the ESP32 to reset and boot (keep the hand still)...")
     time.sleep(2.5)
     old = None if a.keep_accel else disable_pointer_accel()
     try:
-        Engine(ser, a.debug).run()
+        eng = Engine(ser, a.debug)
+        if a.log:
+            eng.tel_file = open(a.log, "w", encoding="utf-8")
+        try:
+            eng.run()
+        finally:
+            if eng.tel_file:
+                eng.tel_file.close()
     finally:
         restore_pointer_accel(old)
 
