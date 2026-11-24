@@ -353,7 +353,6 @@ class Engine:
             self.reset_motion()
             return 0, 0
         a = [ax / ACC_LSB, ay / ACC_LSB, az / ACC_LSB]
-        w_mag = math.sqrt(dot(w, w))
         mag = math.sqrt(dot(a, a))
         if self.was_paused:
             self.was_paused = False
@@ -364,6 +363,7 @@ class Engine:
 
         # bias-corrected gyro, deg/s
         w = [(gx - self.bias[0]) / GYRO_LSB, (gy - self.bias[1]) / GYRO_LSB, (gz - self.bias[2]) / GYRO_LSB]
+        w_mag = math.sqrt(dot(w, w))
         for i in range(3):
             self.sm[i] += EMA_ALPHA * (w[i] - self.sm[i])
 
