@@ -1,3 +1,22 @@
+// ================================================================
+// Wearable Air-Mouse streamer  (ESP32 Dev Module + MPU6050)
+//
+// This firmware only STREAMS raw sensor data. All cursor math,
+// calibration and clicking happens in airmouse.py on the PC.
+//
+// Serial: 115200 baud, one line per frame, 9 integers:
+//   ax,ay,az,gx,gy,gz,flex,btnR,paused
+//   ax..az : raw accel counts (+-2 g  -> 16384 LSB/g)
+//   gx..gz : raw gyro counts  (+-500 dps -> 65.5 LSB/dps)
+//   flex   : analogRead(34), 0..4095 (average of 4 reads)
+//   btnR   : 1 = right button held (debounced)
+//   paused : 1 = pause switch ON (GPIO18 LOW)
+// Lines that start with "ERR" are diagnostics.
+//
+// Pins: SDA=21 SCL=22 | PAUSE=18 (LOW = paused) | BTN_R=23 | FLEX=34
+// No external libraries needed. Tools > Board > "ESP32 Dev Module".
+// ================================================================
+#include <Wire.h>
 
 const int SDA_PIN   = 21;
 const int SCL_PIN   = 22;
@@ -8,6 +27,7 @@ const int FLEX_PIN  = 34;   // flex divider + 10k pull-down (ADC1, input only)
 const unsigned long FRAME_US  = 8000;  // 125 Hz fixed frame period
 const uint8_t       STABLE_N  = 3;     // 3 equal reads in a row (24 ms) = debounced
 
+// MPU6050 registers
 const uint8_t REG_SMPLRT_DIV   = 0x19;
 const uint8_t REG_CONFIG       = 0x1A;  // DLPF
 const uint8_t REG_GYRO_CONFIG  = 0x1B;
@@ -17,6 +37,8 @@ const uint8_t REG_PWR_MGMT_1   = 0x6B;
 const uint8_t REG_WHO_AM_I     = 0x75;
 
 uint8_t mpuAddr = 0;
+
+// debounce state
 bool    pauseStable = false, btnStable = false;
 uint8_t pauseCnt = 0, btnCnt = 0;
 unsigned long nextFrame = 0;
@@ -31,6 +53,8 @@ bool writeReg(uint8_t reg, uint8_t val) {
 }
 
 bool initMPU() {
+  // Full reset, then wake with the gyro-X PLL as clock (more stable than the
+  // internal 8 MHz RC oscillator, which is what PWR_MGMT_1 = 0x00 selects).
   if (!writeReg(REG_PWR_MGMT_1, 0x80)) return false;   // DEVICE_RESET
   delay(100);
   if (!writeReg(REG_PWR_MGMT_1, 0x01)) return false;   // SLEEP=0, CLKSEL=1 (PLL X gyro)
