@@ -2,29 +2,31 @@
 
 // --- Pin Definitions ---
 const int PAUSE_PIN = 18; // SPDT switch to GND (LOW = Paused)
-const int BTN_LEFT  = 19; // Tactile Left-Click to GND
+const int BTN_LEFT  = 19; // Tactile Left-Click (disabled until needed)
 const int BTN_RIGHT = 23; // Tactile Right-Click to GND
-const int FLEX_PIN  = 34; // Analog Flex Sensor (ADC1) with 10k pull-down
+const int FLEX_PIN  = 34; // Analog Flex Sensor (ADC1) + 10k pull-down to GND
 
-// --- Flex Sensor Config ---
+// --- Feature Toggles ---
+const bool USE_BTN_LEFT   = false; // Disabled to prevent stuck breadboard switch clicks
 const bool USE_FLEX_CLICK = false; // Set true once flex sensor + 10k resistor are wired
 const int  FLEX_THRESHOLD = 2100;
 
-// --- Cursor Feel & Filtering (tuned for ±500 deg/s gyro scale) ---
-const int   DEADZONE    = 130;   // ~2 deg/s tremor cutoff
-const float SENSITIVITY = 250.0; // Sweet spot: slightly calmer than original 320, reaches all corners
-const float EMA_ALPHA   = 0.50;  // Snappy smoothing without lag
-const int   AXIS_X_SIGN = -1;    // Flip between -1 and 1 if Left/Right is inverted
-const int   AXIS_Y_SIGN = 1;     // Flip between -1 and 1 if Up/Down is inverted
+// --- Cursor Feel (200 Hz, ±500 deg/s scale) ---
+const int   DEADZONE    = 110;   // Tremor cutoff (~1.7 deg/s)
+const float SENSITIVITY = 340.0; // Lower = faster, Higher = slower/more precise
+const float EMA_ALPHA   = 0.45;  // Smoothing (0.2 = heavy smooth, 1.0 = raw)
+const int   AXIS_X_SIGN = -1;    // Flip 1 / -1 if Left/Right is reversed
+const int   AXIS_Y_SIGN = 1;     // Flip 1 / -1 if Up/Down is reversed
 
-// --- Gesture Thresholds (at ±500 deg/s: 22000 ≈ 335 deg/s intentional snap) ---
-const long          FLICK_THRESH   = 22000;
+// --- Gesture & Debounce ---
+const long          FLICK_THRESH   = 23000;
 const unsigned long DEBOUNCE_MS    = 35;
 const unsigned long BOOT_SETTLE_MS = 400;
 
 byte mpuAddr = 0;
 long baseGx = 0, baseGy = 0, baseGz = 0;
 float smoothGx = 0, smoothGz = 0;
+float remX = 0, remY = 0; // Sub-pixel fractional accumulators
 unsigned long bootTime = 0, lastFlick = 0, lastCooldown = 0;
 
 int stableLeft = 0, lastRawLeft = 0;
@@ -50,7 +52,7 @@ void setup() {
   pinMode(BTN_RIGHT, INPUT_PULLUP);
 
   Wire.begin(21, 22);
-  Wire.setClock(100000); // 100 kHz for higher noise immunity on long jumpers
+  Wire.setClock(400000); // 400 kHz Fast I2C for low-latency reads
   delay(250);
 
   for (byte addr = 0x68; addr <= 0x69; addr++) {
@@ -66,34 +68,18 @@ void setup() {
     return;
   }
 
-  // Wake MPU6050
-  Wire.beginTransmission(mpuAddr);
-  Wire.write(0x6B);
-  Wire.write(0);
-  Wire.endTransmission(true);
-
-  // Set Gyro Full-Scale Range to ±500 deg/s (0x08 -> 65.5 LSB/deg/s)
-  Wire.beginTransmission(mpuAddr);
-  Wire.write(0x1B);
-  Wire.write(0x08);
-  Wire.endTransmission(true);
-
-  // Enable internal 44 Hz Low-Pass Filter (reduces mechanical vibration)
-  Wire.beginTransmission(mpuAddr);
-  Wire.write(0x1A);
-  Wire.write(0x03);
-  Wire.endTransmission(true);
+  Wire.beginTransmission(mpuAddr); Wire.write(0x6B); Wire.write(0x00); Wire.endTransmission(true); // Wake
+  Wire.beginTransmission(mpuAddr); Wire.write(0x1B); Wire.write(0x08); Wire.endTransmission(true); // ±500 deg/s
+  Wire.beginTransmission(mpuAddr); Wire.write(0x1A); Wire.write(0x03); Wire.endTransmission(true); // 44 Hz LPF
 
   Serial.println("CALIBRATING");
-  delay(500); // Gives user half a second to hold hand still
+  delay(500);
 
   int16_t gx, gy, gz;
   int validSamples = 0;
   for (int i = 0; i < 250; i++) {
     if (readGyro(gx, gy, gz)) {
-      baseGx += gx;
-      baseGy += gy;
-      baseGz += gz;
+      baseGx += gx; baseGy += gy; baseGz += gz;
       validSamples++;
     }
     delay(2);
@@ -108,16 +94,13 @@ void setup() {
   Serial.println("READY");
 }
 
-int applyPrecisionCurve(float rawDelta, int deadzone, float sensitivity, int sign) {
+float computeDeltaFloat(float rawDelta, int deadzone, float sensitivity, int sign) {
   float mag = abs(rawDelta);
-  if (mag <= deadzone) return 0;
+  if (mag <= deadzone) return 0.0f;
   float effective = mag - deadzone;
   float normalized = effective / sensitivity;
-  // Precise 1:1 on slow finger moves, accelerates smoothly on wide sweeps to reach edges
-  float curved = normalized * (0.85f + 0.45f * min(normalized / 10.0f, 2.0f));
-  int out = (int)round(curved);
-  if (out == 0 && effective > deadzone * 0.4f) out = 1;
-  return (rawDelta > 0 ? 1 : -1) * sign * out;
+  float curved = normalized * (0.85f + 0.40f * min(normalized / 10.0f, 1.8f));
+  return (rawDelta > 0 ? 1.0f : -1.0f) * sign * curved;
 }
 
 void loop() {
@@ -128,8 +111,8 @@ void loop() {
   }
 
   if (digitalRead(PAUSE_PIN) == LOW) {
-    smoothGx = 0;
-    smoothGz = 0;
+    smoothGx = 0; smoothGz = 0;
+    remX = 0; remY = 0;
     Serial.println("0,0,0,0,0");
     delay(20);
     return;
@@ -137,8 +120,8 @@ void loop() {
 
   int16_t rawGx, rawGy, rawGz;
   if (!readGyro(rawGx, rawGy, rawGz)) {
-    delay(8);
-    return; // Skip dropped I2C frame instead of slamming cursor to corner
+    delay(5);
+    return;
   }
 
   float gx = (float)(rawGx - baseGx);
@@ -147,21 +130,25 @@ void loop() {
   smoothGx = EMA_ALPHA * gx + (1.0f - EMA_ALPHA) * smoothGx;
   smoothGz = EMA_ALPHA * gz + (1.0f - EMA_ALPHA) * smoothGz;
 
-  int rawL = (digitalRead(BTN_LEFT) == LOW) ? 1 : 0;
-  if (USE_FLEX_CLICK && analogRead(FLEX_PIN) > FLEX_THRESHOLD) {
-    rawL = 1;
-  }
+  // Sub-pixel accumulation prevents integer truncation stutter
+  remX += computeDeltaFloat(smoothGz, DEADZONE, SENSITIVITY, AXIS_X_SIGN);
+  remY += computeDeltaFloat(smoothGx, DEADZONE, SENSITIVITY, AXIS_Y_SIGN);
+
+  int dx = (int)trunc(remX);
+  int dy = (int)trunc(remY);
+  remX -= dx;
+  remY -= dy;
+
+  int rawL = (USE_BTN_LEFT && digitalRead(BTN_LEFT) == LOW) ? 1 : 0;
+  if (USE_FLEX_CLICK && analogRead(FLEX_PIN) > FLEX_THRESHOLD) rawL = 1;
   int rawR = (digitalRead(BTN_RIGHT) == LOW) ? 1 : 0;
 
-  if (millis() - bootTime < BOOT_SETTLE_MS) {
-    rawL = 0;
-    rawR = 0;
-  }
+  if (millis() - bootTime < BOOT_SETTLE_MS) { rawL = 0; rawR = 0; }
 
   if (rawL != lastRawLeft) { lastLeftChange = millis(); lastRawLeft = rawL; }
   if ((millis() - lastLeftChange) > DEBOUNCE_MS) { stableLeft = rawL; }
 
-  if (rawR != lastRawRight) { lastRightChange = millis(); lastRawRight = rawR; }
+  if (rawR != lastRawRight) { lastRightChange = millis(); lastRightChange = millis(); lastRawRight = rawR; }
   if ((millis() - lastRightChange) > DEBOUNCE_MS) { stableRight = rawR; }
 
   int gesture = 0;
@@ -170,16 +157,10 @@ void loop() {
     else if (gz < -FLICK_THRESH) { gesture = 3; lastCooldown = millis(); }
   } else if (stableRight == 0 && (millis() - lastCooldown > 1800)) {
     if (abs(gz) > FLICK_THRESH && (millis() - lastFlick > 180)) {
-      if (millis() - lastFlick < 550) {
-        gesture = 1;
-        lastCooldown = millis();
-      }
+      if (millis() - lastFlick < 550) { gesture = 1; lastCooldown = millis(); }
       lastFlick = millis();
     }
   }
-
-  int dx = applyPrecisionCurve(smoothGz, DEADZONE, SENSITIVITY, AXIS_X_SIGN);
-  int dy = applyPrecisionCurve(smoothGx, DEADZONE, SENSITIVITY, AXIS_Y_SIGN);
 
   Serial.print(dx); Serial.print(',');
   Serial.print(dy); Serial.print(',');
@@ -187,5 +168,5 @@ void loop() {
   Serial.print(stableRight); Serial.print(',');
   Serial.println(gesture);
 
-  delay(8);
+  delay(5); // 200 Hz update rate
 }

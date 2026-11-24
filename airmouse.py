@@ -59,7 +59,8 @@ def main() -> None:
         sys.exit(1)
 
     print(f"Connecting to {port} at {args.baud} baud...")
-    ser = serial.Serial(port, args.baud, timeout=1)
+    # timeout=0.01 eliminates serial buffer lag by returning immediately
+    ser = serial.Serial(port, args.baud, timeout=0.01)
     # Flush stale serial buffer bytes on connect so startup boot noise is discarded
     ser.reset_input_buffer()
     time.sleep(0.2)  # Wait for the ESP32 boot settle period (~400 ms)
@@ -70,61 +71,49 @@ def main() -> None:
     # Keyboard click-test state (tracks hold across console frames without GUI message loop)
     kb_l = 0  # 0 = up, 1 = pressed held, 2 = just released
     kb_r = 0  # 0 = up, 1 = pressed held, 2 = just released
+    # ESP32 button state tracking (combined with keyboard hold)
+    esp_l_held = False  # from last drained frame
+    esp_r_held = False  # from last drained frame
     try:
         while True:
-            line = ser.readline().decode("utf-8", errors="ignore").strip()
-            if not line or line in ("READY", "ERR:NO_MPU"):
-                if line == "ERR:NO_MPU":
-                    print("[WARNING] ESP32 reported MPU6050 not detected on I2C!")
-                continue
+            # --- Zero-lag serial drain: read ALL backlogged frames in one iteration ---
+            total_dx = 0
+            total_dy = 0
+            dx_last = 0
+            dy_last = 0
+            l_last = 0
+            r_last = 0
+            gest_last = 0
+            # Drain every currently available byte/line from the serial buffer
+            while ser.in_waiting:
+                raw = ser.readline()  # consume each framed line
+                line = raw.decode("utf-8", errors="ignore").strip()
+                if not line or line in ("READY", "ERR:NO_MPU"):
+                    if line == "ERR:NO_MPU":
+                        print("[WARNING] ESP32 reported MPU6050 not detected on I2C!")
+                    continue
+                parts = line.split(",")
+                if len(parts) != 5:
+                    continue
+                try:
+                    dx, dy, l, r, gest = map(int, parts)
+                except ValueError:
+                    continue
+                total_dx += dx
+                total_dy += dy
+                dx_last = dx
+                dy_last = dy
+                l_last = l
+                r_last = r
+                gest_last = gest
 
-            parts = line.split(",")
-            if len(parts) != 5:
-                continue
-
-            try:
-                dx, dy, l, r, gest = map(int, parts)
-            except ValueError:
-                continue
-
-            # Ignore click state for the first 5 valid frames so bridge never starts
-            # with an accidental held-click glitch
-            if frame_count < 5:
-                frame_count += 1
-                continue
-            # After the guard window, track normally
-            if frame_count == 5:
-                frame_count = 0
-
-            if dx != 0 or dy != 0:
-                user32.mouse_event(MOUSEEVENTF_MOVE, dx, dy, 0, 0)
+            # Issue ONE mouse movement event with accumulated deltas per iteration
+            # so the cursor never lags behind your hand
+            if total_dx != 0 or total_dy != 0:
+                user32.mouse_event(MOUSEEVENTF_MOVE, total_dx, total_dy, 0, 0)
 
             # --- Combine keyboard click-test state with ESP32 button states ---
-            # Left click: active if ESP32 button l=1 OR keyboard . key is held
-            left_active = l | kb_l
-            # Right click: active if ESP32 button r=1 OR keyboard / key is held
-            right_active = r | kb_r
-
-            if left_active != prev_l:
-                user32.mouse_event(MOUSEEVENTF_LEFTDOWN if left_active else MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-                prev_l = left_active
-
-            if right_active != prev_r and gest == 0:
-                user32.mouse_event(MOUSEEVENTF_RIGHTDOWN if right_active else MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
-                prev_r = right_active
-
-            if gest == 1:
-                # Double-flick -> Ctrl + Alt + Shift + W (AutoHotkey v2 workflow trigger)
-                press_combo([VK_CONTROL, VK_MENU, VK_SHIFT, VK_W])
-            elif gest == 2:
-                # Right-hold + Left flick -> Snap window left (Win + Left)
-                press_combo([VK_LWIN, VK_LEFT])
-            elif gest == 3:
-                # Right-hold + Right flick -> Snap window right (Win + Right)
-                press_combo([VK_LWIN, VK_RIGHT])
-
-            # --- Keyboard hold detection (GetAsyncKeyState works in console apps) ---
-            # '.' / '>' key -> Left Click hold
+            # Read keyboard hold state via GetAsyncKeyState (works in console apps)
             if user32.GetAsyncKeyState(VK_OEM_PERIOD) & 0x8000:
                 kb_l = 1  # key is held down
             else:
@@ -135,7 +124,7 @@ def main() -> None:
                 if kb_l >= 2:
                     kb_l = 0  # reset after processed
 
-            # '/' / '?' key -> Right Click hold
+            # Right click: active if keyboard / key is held (kb_r)
             if user32.GetAsyncKeyState(VK_OEM_2) & 0x8000:
                 kb_r = 1  # key is held down
             else:
@@ -145,6 +134,35 @@ def main() -> None:
                     user32.mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
                 if kb_r >= 2:
                     kb_r = 0  # reset after processed
+
+            # Combined left click: keyboard hold OR last ESP32 button state
+            # Since USE_BTN_LEFT=false in firmware, we rely on keyboard hold for now
+            # but the framework combines both: left_active = kb_l or esp_l_held
+            left_active = kb_l | (1 if esp_l_held else 0)
+            right_active = kb_r | (1 if esp_r_held else 0)
+
+            if left_active != prev_l:
+                user32.mouse_event(MOUSEEVENTF_LEFTDOWN if left_active else MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                prev_l = left_active
+
+            if right_active != prev_r:
+                user32.mouse_event(MOUSEEVENTF_RIGHTDOWN if right_active else MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
+                prev_r = right_active
+
+            # Gesture handling using the last read gesture from the drained frames
+            if gest_last == 1:
+                # Double-flick -> Ctrl + Alt + Shift + W (AutoHotkey v2 workflow trigger)
+                press_combo([VK_CONTROL, VK_MENU, VK_SHIFT, VK_W])
+            elif gest_last == 2:
+                # Right-hold + Left flick -> Snap window left (Win + Left)
+                press_combo([VK_LWIN, VK_LEFT])
+            elif gest_last == 3:
+                # Right-hold + Right flick -> Snap window right (Win + Right)
+                press_combo([VK_LWIN, VK_RIGHT])
+
+            # Update ESP32 held state for next iteration
+            esp_l_held = bool(l_last)
+            esp_r_held = bool(r_last)
 
     except KeyboardInterrupt:
         print("\nStopping Air-Mouse bridge...")
