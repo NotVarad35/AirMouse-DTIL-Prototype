@@ -3,7 +3,8 @@
 ESP32 streams (115200 baud):  ax,ay,az,gx,gy,gz,flex,btnR,paused
   gyro  +-500 dps -> 65.5 LSB/dps      accel +-2 g -> 16384 LSB/g
 
-Run:   python airmouse.py --port COM5          (--debug = live status line, --dry = test without moving the real cursor)
+Run:   python airmouse.py --port COM5          (first launch runs a 5 s hardware checkup; --skip-checkup bypasses it)
+       --debug = live status line, --dry = test without moving the real cursor
        -t/--telemetry = live variables (F9 toggles), --log FILE = save them too
        options: --fwd x|y  --gain N  --invx  --invy   (on exit it prints the command that restores your tuning)
 
@@ -15,7 +16,7 @@ Keys (work globally, click the terminal first so F5 etc. don't hit another app):
 Hardware: pause switch GPIO18 (freezes cursor, releases clicks), right button GPIO23, flex GPIO34.
 """
 import argparse, ctypes, math, sys, time
-from collections import deque
+from collections import Counter, deque
 import serial, serial.tools.list_ports
 
 user32 = ctypes.windll.user32
@@ -39,6 +40,7 @@ BIAS_STILL_S = 0.5         # ... for this long
 HOLD_S = 0.18              # press longer than this = hold/drag; shorter = click
 LOOKAHEAD = 2              # frames of cursor motion held back so a click can discard the nudge before it
 TEL_INTERVAL = 0.20       # seconds between telemetry records (5 per second)
+CHECKUP_S = 5.0            # first-connect hardware checkup window before calibration
 RESUME_HOLD_S = 0.3        # cursor frozen this long after the pause switch is released
 MAX_STEP = 300             # safety clamp on pixels per batch
 FLEX_CONFIRM = 2           # consecutive frames needed to switch the flex click on/off
@@ -191,6 +193,10 @@ class Engine:
         self.t_start = time.monotonic()
         self.tel_t = 0.0
         self.tel_file = None
+        self.prev_paused = None
+        self.prev_btn_r = None
+        self.prev_flex_on = None
+        self.hw_log_t = 0.0
 
     # ---------- serial ----------
     def frames(self):
@@ -341,6 +347,7 @@ class Engine:
 
     def _process(self, f, now):
         ax, ay, az, gx, gy, gz, flex, btn_r, paused = f
+        self.log_hardware(ax, ay, az, gx, gy, gz, flex, btn_r, paused, now)
         self.last_flex = flex
         self.om_h = self.om_v = 0.0
         self.mag = math.sqrt((ax / ACC_LSB) ** 2 + (ay / ACC_LSB) ** 2 + (az / ACC_LSB) ** 2)
@@ -435,6 +442,47 @@ class Engine:
                              f"flex={flex} on={int(self.flex_on)} | L={self.left_state} R={int(self.right_held)} | move=({dx:+d},{dy:+d})")
             print(self.last_dbg)
         return dx, dy
+
+    def log_hardware(self, ax, ay, az, gx, gy, gz, flex, btn_r, paused, now):
+        sw_state = "ON (PAUSED)" if paused else "OFF (ACTIVE)"
+        btn_state = "PRESSED" if btn_r else "RELEASED"
+        r_ohms, bend_deg = flex_estimate(flex)
+        flex_info = (
+            f"adc={flex:4d} (~{r_ohms/1000:4.1f}kΩ, ~{bend_deg:2.0f}°) click={'ON' if self.flex_on else 'off'}"
+            if r_ohms is not None
+            else f"adc={flex:4d} (check wiring) click={'ON' if self.flex_on else 'off'}"
+        )
+
+        # Immediate log lines when switch or right-click button changes state
+        if self.prev_paused is not None and paused != self.prev_paused:
+            print(f"\n[SWITCH GPIO18] -> {sw_state}")
+        if self.prev_btn_r is not None and btn_r != self.prev_btn_r:
+            print(f"\n[BTN_R  GPIO23] -> {btn_state} (held={int(self.right_held)})")
+        if self.prev_flex_on is not None and self.flex_on != self.prev_flex_on:
+            print(f"\n[FLEX   GPIO34] -> CLICK {'ENGAGED' if self.flex_on else 'RELEASED'} (adc={flex})")
+
+        self.prev_paused = paused
+        self.prev_btn_r = btn_r
+        self.prev_flex_on = self.flex_on
+
+        # Periodic formatted status block when --debug or -t/--telemetry is active
+        if (self.debug or Cfg.telemetry) and (now - self.hw_log_t >= 0.25):
+            self.hw_log_t = now
+            g_dps = [
+                (gx - self.bias[0]) / GYRO_LSB,
+                (gy - self.bias[1]) / GYRO_LSB,
+                (gz - self.bias[2]) / GYRO_LSB,
+            ]
+            line = (
+                f"[HW] SW:{'ON ' if paused else 'OFF'} | BTN_R:{'DN' if btn_r else 'UP'} | "
+                f"FLEX:{flex_info} | "
+                f"MPU a=({ax:+6d},{ay:+6d},{az:+6d}) g_dps=({g_dps[0]:+5.1f},{g_dps[1]:+5.1f},{g_dps[2]:+5.1f}) "
+                f"h/v=({self.om_h:+5.1f},{self.om_v:+5.1f})"
+            )
+            print(line)
+            if self.tel_file:
+                self.tel_file.write(line + "\n")
+                self.tel_file.flush()
 
     def telemetry(self, now):
         """One record = 3 short lines (each <= 118 chars, so a 120-column terminal never wraps them):
@@ -610,7 +658,90 @@ def find_port(explicit):
     sys.exit(1)
 
 
+def hardware_checkup(ser, seconds=CHECKUP_S):
+    """First-connect check: listen for valid frames + firmware diagnostics before calibration."""
+    print(f"\n[CHECKUP] Listening on {ser.port} @ {ser.baudrate} baud for {seconds:g}s ...")
+    print("          Flip the PAUSE switch, press the right-click button, and bend the flex sensor now.")
+    buf = b""
+    frames = []
+    errs = Counter()
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < seconds:
+        n = ser.in_waiting
+        if n:
+            buf += ser.read(n)
+            if b"\n" in buf:
+                *lines, buf = buf.split(b"\n")
+                for ln in lines:
+                    text = ln.decode("ascii", "ignore").strip()
+                    if not text:
+                        continue
+                    if text.startswith("ERR") or text.startswith("INFO"):
+                        errs[text.split()[0]] += 1
+                        continue
+                    f = parse(text)
+                    if f:
+                        frames.append(f)
+        time.sleep(0.01)
+
+    n = len(frames)
+    print(f"[CHECKUP] Valid 9-field frames: {n} (~{n / seconds:.0f} Hz over {seconds:.0f}s; firmware target 125 Hz)")
+    if n:
+        ax, ay, az, gx, gy, gz, flex, btn_r, paused = frames[-1]
+        print(f"          last: a=({ax},{ay},{az}) g=({gx},{gy},{gz}) flex={flex} btnR={btn_r} paused={paused}")
+        flexes = [f[6] for f in frames]
+        lo, hi = min(flexes), max(flexes)
+        print(f"[CHECKUP] FLEX  GPIO34: min={lo} max={hi} delta={hi - lo}")
+        if hi == 0:
+            print("          -> No ADC activity: check GPIO34 divider + 10k pull-down and the tether lead.")
+        elif hi - lo < 10:
+            print("          -> Bend the flex sensor during checkup; a small delta means it may be loose/unwired.")
+        btn_t = sum(1 for a, b in zip(frames, frames[1:]) if a[7] != b[7])
+        pause_t = sum(1 for a, b in zip(frames, frames[1:]) if a[8] != b[8])
+        print(f"[CHECKUP] BTN_R GPIO23: {btn_t} toggle(s) | PAUSE GPIO18: {pause_t} toggle(s)")
+        if not btn_t:
+            print("          -> No button toggle seen; press the right-click button during checkup to verify.")
+        if not pause_t:
+            print("          -> No switch toggle seen; flip the pause switch during checkup to verify.")
+    else:
+        print("[CHECKUP] FLEX/BTN_R/PAUSE: no frames yet, cannot evaluate inputs.")
+
+    diag_keys = ("ERR:NO_MPU", "ERR:I2C_READ", "ERR:MPU_INIT_FAILED")
+    for key in diag_keys:
+        if errs[key]:
+            print(f"[CHECKUP] {key}: {errs[key]} message(s)")
+    other = sum(v for k, v in errs.items() if k not in diag_keys)
+    if other:
+        print(f"[CHECKUP] Other ERR/INFO messages: {other}")
+
+    if errs["ERR:NO_MPU"]:
+        print("\n[CHECKUP] ERR:NO_MPU - MPU6050 not answering at 0x68. Check:")
+        print("          1. MPU VCC -> 3V3 and GND -> GND (shared ground with ESP32)")
+        print("          2. SDA -> GPIO21, SCL -> GPIO22, AD0 -> GND (sets address 0x68)")
+        print("          3. All six Ethernet-tether conductors and the hand-mount solder joints")
+        print("          4. Re-flash airmouse.ino; Serial Monitor shows the INFO/ERR lines")
+    if errs["ERR:I2C_READ"]:
+        print("\n[CHECKUP] ERR:I2C_READ - intermittent I2C: check SDA/SCL/3V3/GND and tether strain relief.")
+    if errs["ERR:MPU_INIT_FAILED"]:
+        print("\n[CHECKUP] ERR:MPU_INIT_FAILED - MPU answered but init failed: re-flash and check 3V3/GND.")
+
+    if n and not errs["ERR:NO_MPU"]:
+        print("\n[CHECKUP] PASS - valid frames are arriving. Continuing to calibration ...")
+    elif n:
+        print("\n[CHECKUP] Frames arrived, but ERR:NO_MPU was seen earlier - recheck the tether before")
+        print("          trusting calibration. Continuing to calibration ...")
+    else:
+        print("\n[CHECKUP] No valid frames: confirm COM port, close Serial Monitor, verify 115200 baud.")
+        print("          Continuing to calibration; it reports the exact failure and F8 recalibrates later.")
+    return n
+
+
 def main():
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
     ap = argparse.ArgumentParser()
     ap.add_argument("-p", "--port")
     ap.add_argument("-b", "--baud", type=int, default=115200)
@@ -623,6 +754,7 @@ def main():
     ap.add_argument("--invx", action="store_true", help="invert X (F11)")
     ap.add_argument("--invy", action="store_true", help="invert Y (F12)")
     ap.add_argument("--dry", action="store_true", help="test run: read everything, but never move or click the real mouse")
+    ap.add_argument("--skip-checkup", action="store_true", help="skip the 5 s first-connect hardware checkup")
     a = ap.parse_args()
     Cfg.fwd_axis = 1 if a.fwd == "y" else 0
     Cfg.telemetry = a.telemetry or bool(a.log)
@@ -636,6 +768,10 @@ def main():
     ser = serial.Serial(find_port(a.port), a.baud, timeout=0)
     print("Port open. Waiting 2.5 s for the ESP32 to reset and boot (keep the hand still)...")
     time.sleep(2.5)
+    if a.skip_checkup:
+        print("[CHECKUP] Skipped (--skip-checkup).")
+    else:
+        hardware_checkup(ser)
     old = None if a.keep_accel else disable_pointer_accel()
     try:
         eng = Engine(ser, a.debug)
