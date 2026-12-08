@@ -1,21 +1,4 @@
-// ================================================================
-// Wearable Air-Mouse streamer  (ESP32 Dev Module + MPU6050)
-//
-// This firmware only STREAMS raw sensor data. All cursor math,
-// calibration and clicking happens in airmouse.py on the PC.
-//
-// Serial: 115200 baud, one line per frame, 9 integers:
-//   ax,ay,az,gx,gy,gz,flex,btnR,paused
-//   ax..az : raw accel counts (+-2 g  -> 16384 LSB/g)
-//   gx..gz : raw gyro counts  (+-500 dps -> 65.5 LSB/dps)
-//   flex   : analogRead(34), 0..4095 (average of 4 reads)
-//   btnR   : 1 = right button held (debounced)
-//   paused : 1 = pause switch ON (GPIO18 LOW)
-// Lines that start with "ERR" are diagnostics.
-//
-// Pins: SDA=21 SCL=22 | PAUSE=18 (LOW = paused) | BTN_R=23 | FLEX=34
-// No external libraries needed. Tools > Board > "ESP32 Dev Module".
-// ================================================================
+
 #include <Wire.h>
 
 const int SDA_PIN   = 21;
