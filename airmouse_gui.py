@@ -82,6 +82,7 @@ class App:
         self.game_state = "-"
         self.pending_status = None
         self.old_accel = None
+        self.connecting = False
 
         pad = {"padx": 10, "pady": 4}
 
@@ -205,6 +206,9 @@ class App:
         self.engine = None
 
     def toggle_mouse(self):
+        if self.connecting:
+            self.say("Still connecting - wait a moment before clicking again.")
+            return
         if self.mode == "mouse":
             self.stop_all()
             self.start_btn.config(text="Start")
@@ -216,6 +220,9 @@ class App:
         self.game_btn.config(text="Game mode: OFF", bg="#444")
 
     def toggle_game(self):
+        if self.connecting:
+            self.say("Still connecting - wait for 'Game mode on' before clicking again.")
+            return
         if self.mode == "game":
             self.stop_all()
             self.game_btn.config(text="Game mode: OFF", bg="#444")
@@ -254,7 +261,9 @@ class App:
             return None
         self.say(f"Opened {port}. Waiting 2.5 s for the ESP32 to boot (hold still)...")
         self.set_status("Connecting...")
+        self.connecting = True
         time.sleep(2.5)
+        self.connecting = False
         return ser
 
     def mouse_worker(self):
@@ -342,7 +351,9 @@ class App:
             ser.reset_input_buffer()
             base = None
             cal = []
-            cal_t0 = time.monotonic()
+            cal_t0 = None
+            nframes = 0
+            t_diag = time.monotonic()
             buf = b""
             last_rx = time.monotonic()
             t_pwm = time.monotonic()
@@ -355,7 +366,7 @@ class App:
                 now = time.monotonic()
                 if self.recal_evt.is_set():
                     self.recal_evt.clear()
-                    base, cal, cal_t0 = None, [], now
+                    base, cal, cal_t0 = None, [], None
                     keys.release_all()
                     self.set_status("Calibrating neutral pose...")
                 try:
@@ -375,19 +386,27 @@ class App:
                     last_game_check = now
                     in_game = self.g_any.get() or foreground_exe() == GAME_EXE
                 if f is None:
+                    if base is None and now - t_diag > 2.0:
+                        t_diag = now
+                        self.say(f"Waiting for sensor frames... got {nframes} so far. If this stays 0: replug USB, close other programs using COM5.")
                     if now - last_rx > bd.SILENCE_S:
                         keys.release_all()
                         self.set_status("No data from ESP32")
                     time.sleep(0.005)
                     continue
                 last_rx = now
+                nframes += 1
                 ang = bd.tilt_deg(f, self.g_swap.get(), self.g_inv.get())
                 if base is None:
+                    if cal_t0 is None:
+                        cal_t0 = now
+                        self.say("Sensor data is arriving - hold your neutral pose for 1.5 s...")
                     if f["ax"] or f["ay"] or f["az"]:
                         cal.append(ang)
                     if now - cal_t0 >= bd.CAL_S and cal:
                         base = sum(cal) / len(cal)
-                        self.say(f"Neutral set ({base:.1f} deg).")
+                        self.say(f"Neutral set ({base:.1f} deg, {len(cal)} frames).")
+                        self.set_status("Game mode armed - click into Cyberpunk")
                     continue
                 if not in_game:
                     keys.release_all()
