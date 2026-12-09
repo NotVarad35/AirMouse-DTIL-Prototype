@@ -60,6 +60,7 @@ TWIST_AFTER_S = 0.20       # cursor stays frozen this long after a fast roll
 
 class Cfg:
     gain = 16.0           # pixels per degree of
+    x_boost = 1.5         # extra px/deg on the horizontal axis only (--xboost)
     inv_x = False          # F11
     inv_y = False          # F12
     fwd_axis = 0           # F7: sensor axis that points along the fingers (1 = Y, 0 = X)
@@ -68,6 +69,11 @@ class Cfg:
     twist_deg = TWIST_DEG
     show_twist = False     # F5
     telemetry = False      # F9 / --telemetry
+
+
+def center_cursor():
+    """Put the pointer in the middle of the screen so the calibrated pose starts at the centre."""
+    user32.SetCursorPos(user32.GetSystemMetrics(0) // 2, user32.GetSystemMetrics(1) // 2)
 
 
 def down(vk):
@@ -126,6 +132,12 @@ class DryUser32:
 
     def mouse_event(self, *a):
         pass
+
+    def SetCursorPos(self, *a):
+        return 1
+
+    def GetSystemMetrics(self, i):
+        return self.real.GetSystemMetrics(i)
 
     def GetAsyncKeyState(self, vk):
         return self.real.GetAsyncKeyState(vk)
@@ -425,7 +437,7 @@ class Engine:
             m -= self.deadzone
             return math.copysign(m * (1.0 + min(m / 200.0, 0.5)), o)   # up to 1.5x for fast moves
 
-        mx = shape(om_x) * Cfg.gain * self.dt
+        mx = shape(om_x) * (Cfg.gain + Cfg.x_boost) * self.dt
         my = shape(om_y) * Cfg.gain * self.dt
         if LOOKAHEAD > 0:
             self.pipe.append((mx, my))
@@ -587,10 +599,12 @@ class Engine:
             print(f"\n[GAIN] {Cfg.gain:.0f} px/deg")
         if e.hit(VK_F8):
             self.release_all()
+            center_cursor()
             self.countdown(3)
             self.calibrate(fatal=False)
 
     def run(self):
+        center_cursor()
         self.countdown(3)
         self.calibrate()
         self.t_start = time.monotonic()
@@ -739,6 +753,7 @@ def main():
     ap.add_argument("-t", "--telemetry", action="store_true", help="print live variables (3 lines, 5x per second); F9 toggles it")
     ap.add_argument("--log", metavar="FILE", help="also write the telemetry lines to FILE (implies --telemetry)")
     ap.add_argument("--fwd", choices=["x", "y"], default="x", help="sensor axis that points along the fingers (F7 swaps it live)")
+    ap.add_argument("--xboost", type=float, default=Cfg.x_boost, help="extra px/deg added to the horizontal axis only")
     ap.add_argument("--gain", type=float, default=Cfg.gain, help="pixels per degree (the [ and ] keys change it live)")
     ap.add_argument("--invx", action="store_true", help="invert X (F11)")
     ap.add_argument("--invy", action="store_true", help="invert Y (F12)")
@@ -750,6 +765,7 @@ def main():
     Cfg.fwd_axis = 1 if a.fwd == "y" else 0
     Cfg.telemetry = a.telemetry or bool(a.log)
     Cfg.gain = a.gain
+    Cfg.x_boost = a.xboost
     Cfg.inv_x, Cfg.inv_y = a.invx, a.invy
     Cfg.twist_deg = max(8.0, a.twist_deg)
     Cfg.use_twist = a.twist
