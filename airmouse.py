@@ -760,7 +760,7 @@ def main():
     ap.add_argument("--twist-deg", type=float, default=TWIST_DEG, help="roll (deg) from the calibrated pose that counts as a twist click")
     ap.add_argument("--twist", action="store_true", help="enable the wrist-twist click (off by default; F3 toggles it live)")
     ap.add_argument("--dry", action="store_true", help="test run: read everything, but never move or click the real mouse")
-    ap.add_argument("--skip-checkup", action="store_true", help="skip the 5 s first-connect hardware checkup")
+    ap.add_argument("-sc", "--skip-checkup", action="store_true", help="skip the 5 s first-connect hardware checkup")
     a = ap.parse_args()
     Cfg.fwd_axis = 1 if a.fwd == "y" else 0
     Cfg.telemetry = a.telemetry or bool(a.log)
