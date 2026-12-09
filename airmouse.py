@@ -1,6 +1,6 @@
 """Wearable Air-Mouse host bridge (Windows, Python 3, pyserial only).
 
-ESP32 streams (115200 baud):  ax,ay,az,gx,gy,gz,flex,btnR,paused
+ESP32 streams (115200 baud):  ax,ay,az,gx,gy,gz,flex,btnR,paused   (flex field is ignored: no flex sensor)
   gyro  +-500 dps -> 65.5 LSB/dps      accel +-2 g -> 16384 LSB/g
 
 Run:   python airmouse.py --port COM5          (first launch runs a 5 s hardware checkup; --skip-checkup bypasses it)
@@ -9,11 +9,13 @@ Run:   python airmouse.py --port COM5          (first launch runs a 5 s hardware
        options: --fwd x|y  --gain N  --invx  --invy   (on exit it prints the command that restores your tuning)
 
 Keys (work globally, click the terminal first so F5 etc. don't hit another app):
-  F5  live flex value on/off      F6  flex click ON/OFF      F7  swap forward axis (Y <-> X)
+  F5  live twist angle on/off      F7  swap forward axis (Y <-> X)
   F8  recalibrate (hold still)    F11 invert X               F12 invert Y
   F9  live telemetry on/off
+  F3  wrist-twist click ON/OFF (default OFF, or start with --twist)    F4  twist direction: either / + / -
+  Twist = roll the hand about the finger axis like a doorknob: short twist = click, hold the twist = drag.
   [ ] sensitivity down/up         .   left click / hold-drag (test)   /  right click / hold (test)
-Hardware: pause switch GPIO18 (freezes cursor, releases clicks), right button GPIO23, flex GPIO34.
+Hardware: pause switch GPIO18 (freezes cursor, releases clicks), button GPIO23 = left click / hold-drag.
 """
 import argparse, ctypes, math, sys, time
 from collections import Counter, deque
@@ -24,6 +26,8 @@ MOVE, LDOWN, LUP, RDOWN, RUP = 0x0001, 0x0002, 0x0004, 0x0008, 0x0010
 VK_PERIOD, VK_SLASH, VK_LBR, VK_RBR = 0xBE, 0xBF, 0xDB, 0xDD
 VK_F1 = 0x70
 VK_F2 = 0x71
+VK_F3 = 0x72
+VK_F4 = 0x73
 VK_F5, VK_F6, VK_F7, VK_F8, VK_F11, VK_F12 = 0x74, 0x75, 0x76, 0x77, 0x7A, 0x7B
 VK_F9 = 0x78
 
@@ -43,24 +47,26 @@ TEL_INTERVAL = 0.20       # seconds between telemetry records (5 per second)
 CHECKUP_S = 5.0            # first-connect hardware checkup window before calibration
 RESUME_HOLD_S = 0.3        # cursor frozen this long after the pause switch is released
 MAX_STEP = 300             # safety clamp on pixels per batch
-FLEX_CONFIRM = 2           # consecutive frames needed to switch the flex click on/off
-FLEX_MIN_ON = 300          # ADC counts away from the relaxed value that count as a click (OFF = half of this).
-                           # Use F5 and bend fully: if the delta only reaches ~500, lower this to ~200.
-FLEX_R_DIV = 10000.0       # your pull-down resistor (ohms)
-FLEX_R_FLAT = 25000.0      # typical flat resistance, taken from the roboattic guide (check with F5)
-FLEX_R_BENT = 100000.0     # typical resistance at 90 deg, same source
 STILL_STD_DPS = 3.0        # calibration rejected if gyro noise is above this (hand moved)
 MAX_BIAS_DPS = 20.0        # MPU6050 zero-rate offset is within +-20 deg/s; more than that = bad calibration
 CAL_TRIES = 8              # calibration windows (~1.6 s each) before giving up
+TWIST_DEG = 25.0           # roll away from the calibrated pose that counts as a twist click (--twist-deg)
+TWIST_OFF_FRAC = 0.5       # twist is released when it falls back below this fraction of TWIST_DEG
+TWIST_CONFIRM = 2          # consecutive frames beyond the threshold before the twist counts
+TWIST_HOLD_S = 0.35        # twist held longer than this = drag (a twist is slower than a key press, so > HOLD_S)
+TWIST_FREEZE_DPS = 45.0    # roll rate above this freezes the cursor, so the twist itself never moves it
+TWIST_AFTER_S = 0.20       # cursor stays frozen this long after a fast roll
 
 
 class Cfg:
-    gain = 8.0            # pixels per degree of
+    gain = 16.0           # pixels per degree of
     inv_x = False          # F11
     inv_y = False          # F12
-    fwd_axis = 1           # F7: sensor axis that points along the fingers (1 = Y, 0 = X)
-    use_flex = False       # F6
-    show_flex = False      # F5
+    fwd_axis = 0           # F7: sensor axis that points along the fingers (1 = Y, 0 = X)
+    use_twist = False      # F3 (off by default: cursor first, clicks later)
+    twist_dir = 0          # F4: 0 = either direction, +1 / -1 = one direction only
+    twist_deg = TWIST_DEG
+    show_twist = False     # F5
     telemetry = False      # F9 / --telemetry
 
 
@@ -92,16 +98,15 @@ def dot(a, b):
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 
 
-def flex_estimate(adc):
-    """ADC counts -> (approx. flex resistance in ohms, approx. bend in deg). Same maths as the roboattic guide
-    (R = Rdiv * (Vcc/V - 1), angle linear between flat and 90 deg) but with the ESP32's 12-bit ADC (4095, not 1023).
-    The result is only an estimate: it assumes typical flex-sensor values and the ESP32 ADC is not perfectly linear."""
-    v = adc * 3.3 / 4095.0
-    if v < 0.02:
-        return None, None
-    r = FLEX_R_DIV * (3.3 / v - 1.0)
-    ang = (r - FLEX_R_FLAT) / (FLEX_R_BENT - FLEX_R_FLAT) * 90.0
-    return r, max(0.0, min(90.0, ang))
+def wrap180(x):
+    return (x + 180.0) % 360.0 - 180.0
+
+
+def roll_of(g, fwd_axis):
+    """Roll about the finger axis (the doorknob twist), in degrees, from the gravity unit vector (sensor frame).
+    Independent of how far the forearm is pitched up or down."""
+    side = g[0] if fwd_axis == 1 else g[1]
+    return math.degrees(math.atan2(side, g[2]))
 
 
 def parse(line):
@@ -171,14 +176,14 @@ class Engine:
         self.right_t = 0.0
         self.was_paused = False
         self.resume_until = 0.0
-        self.flex_base = 0.0
-        self.flex_on_thr = 300.0
-        self.flex_off_thr = 150.0
-        self.flex_ok = False
-        self.flex_on = False
-        self.flex_hi = self.flex_lo = 0
+        self.roll0 = 0.0                     # roll of the calibrated relaxed pose
+        self.twist = 0.0                     # current roll away from that pose, deg
+        self.om_f = 0.0                      # smoothed roll rate about the finger axis, deg/s
+        self.twist_on = False
+        self.twist_hi = self.twist_lo = 0
+        self.twist_frz_until = 0.0
+        self.left_src = "key"
         self.edge = Edge()
-        self.last_flex = 0
         self.last_err = 0.0
         self.last_rx = time.monotonic()
         self.dbg_t = 0.0
@@ -195,7 +200,6 @@ class Engine:
         self.tel_file = None
         self.prev_paused = None
         self.prev_btn_r = None
-        self.prev_flex_on = None
         self.hw_log_t = 0.0
 
     # ---------- serial ----------
@@ -227,7 +231,7 @@ class Engine:
         for attempt in range(tries):
             self.ser.reset_input_buffer()
             self.buf = b""
-            gs, accs, flexes = [], [], []
+            gs, accs = [], []
             t_first = t_last = None
             n_paused = 0
             t0 = time.monotonic()
@@ -241,7 +245,6 @@ class Engine:
                     t_last = now
                     gs.append(f[3:6])
                     accs.append(f[0:3])
-                    flexes.append(f[6])
                 time.sleep(0.004)
             if len(gs) < 40:
                 why = "the PAUSE switch is ON (flip it to the other position)" if n_paused > 10 else \
@@ -253,11 +256,9 @@ class Engine:
             n = len(gs)
             mean = [sum(g[i] for g in gs) / n for i in range(3)]
             std = [math.sqrt(sum((g[i] - mean[i]) ** 2 for g in gs) / n) / GYRO_LSB for i in range(3)]
-            worst_bias = max(abs(m) for m in mean) / GYRO_LSB
-            if max(std) > STILL_STD_DPS or worst_bias > MAX_BIAS_DPS:
-                print(f"   NOT still enough (gyro noise {max(std):.1f} deg/s, need < {STILL_STD_DPS}; "
-                      f"offset {worst_bias:.1f} deg/s, need < {MAX_BIAS_DPS:.0f}). Hold still - try {attempt + 2}/{tries}...")
-                continue
+            # no "hold still" rejection any more: the median ignores brief motion, and the slow bias tracking
+            # (while the hand is still) fixes any remaining offset within a few seconds
+            mean = [sorted(g[i] for g in gs)[n // 2] for i in range(3)]
             break
         else:
             print("!! Could not get a still window. If the sensor is resting on a table and this still fails, "
@@ -278,26 +279,19 @@ class Engine:
             dt = (t_last - t_first) / (n - 1)
             if 0.004 <= dt <= 0.02:
                 self.dt = dt
-        fm = sum(flexes) / n
-        p2p = max(flexes) - min(flexes)
-        self.flex_base = fm
-        self.flex_on_thr = max(float(FLEX_MIN_ON), 3.0 * p2p)
-        self.flex_off_thr = self.flex_on_thr / 2.0
-        self.flex_ok = 30 < fm < 4060 and p2p < 200
         self.reset_motion()
         self.left_state = "IDLE"
-        self.flex_on = False
-        self.flex_hi = self.flex_lo = 0
+        self.roll0 = roll_of(self.grav, Cfg.fwd_axis)
+        self.twist = 0.0
+        self.twist_on = False
+        self.twist_hi = self.twist_lo = 0
         print(f"OK  {n} frames | rate {1.0 / self.dt:.0f} Hz | gyro bias(raw)={['%.0f' % b for b in self.bias]} "
               f"| noise {max(std):.2f} deg/s")
         print(f"    accel magnitude {mag:.2f} g (should be 0.95-1.05) | resting tilt of sensor Z from vertical: {tilt:.0f} deg")
         if not 0.9 < mag < 1.1:
             print("    !! accel magnitude is not ~1 g even though the hand was still: check wiring, or the sensor range")
-        if not self.flex_ok:
-            print(f"    flex: reads {fm:.0f} (noise {p2p}) -> sensor looks unwired/noisy, flex click will be unreliable")
-        else:
-            r, ang = flex_estimate(fm)
-            print(f"    flex: relaxed value {fm:.0f} (~{r / 1000:.0f}k, ~{ang:.0f} deg bend); click ON when it moves > {self.flex_on_thr:.0f}, OFF when < {self.flex_off_thr:.0f} from that")
+        print(f"    twist click: roll your hand like a doorknob more than {Cfg.twist_deg:.0f} deg from this pose "
+              f"({'ON' if Cfg.use_twist else 'OFF, F3 turns it on'}); short = click, hold = drag")
         return True
 
     def countdown(self, secs=3):
@@ -348,7 +342,6 @@ class Engine:
     def _process(self, f, now):
         ax, ay, az, gx, gy, gz, flex, btn_r, paused = f
         self.log_hardware(ax, ay, az, gx, gy, gz, flex, btn_r, paused, now)
-        self.last_flex = flex
         self.om_h = self.om_v = 0.0
         self.mag = math.sqrt((ax / ACC_LSB) ** 2 + (ay / ACC_LSB) ** 2 + (az / ACC_LSB) ** 2)
         self.frz = "-"
@@ -407,13 +400,20 @@ class Engine:
         if Cfg.inv_y:
             om_y = -om_y
 
-        self.buttons(btn_r, flex, now)
+        # wrist twist (roll about the finger axis) = left click
+        self.twist = wrap180(roll_of(self.grav, Cfg.fwd_axis) - self.roll0)
+        self.om_f = dot(self.sm, fwd)
+        self.update_twist(now)
+
+        self.buttons(btn_r, now)
 
         frozen = (self.left_state == "PENDING"
                   or (self.right_held and now - self.right_t < HOLD_S)
-                  or now < self.resume_until)
+                  or now < self.resume_until
+                  or now < self.twist_frz_until)
         if frozen:
-            self.frz = ("C" if self.left_state == "PENDING" else "R" if (self.right_held and now - self.right_t < HOLD_S) else "S")
+            self.frz = ("C" if self.left_state == "PENDING" else "R" if (self.right_held and now - self.right_t < HOLD_S)
+                        else "T" if now < self.twist_frz_until else "S")
             self.remx = self.remy = 0.0
             self.flush_pipe()
             return 0, 0
@@ -439,31 +439,22 @@ class Engine:
             self.dbg_t = now
             self.last_dbg = (f"rate={1 / self.dt:.0f}Hz om_h={om_h:+6.1f} om_v={om_v:+6.1f} dps | "
                              f"grav=({self.grav[0]:+.2f},{self.grav[1]:+.2f},{self.grav[2]:+.2f}) | "
-                             f"flex={flex} on={int(self.flex_on)} | L={self.left_state} R={int(self.right_held)} | move=({dx:+d},{dy:+d})")
+                             f"twist={self.twist:+5.1f} on={int(self.twist_on)} | L={self.left_state} R={int(self.right_held)} | move=({dx:+d},{dy:+d})")
             print(self.last_dbg)
         return dx, dy
 
     def log_hardware(self, ax, ay, az, gx, gy, gz, flex, btn_r, paused, now):
         sw_state = "ON (PAUSED)" if paused else "OFF (ACTIVE)"
         btn_state = "PRESSED" if btn_r else "RELEASED"
-        r_ohms, bend_deg = flex_estimate(flex)
-        flex_info = (
-            f"adc={flex:4d} (~{r_ohms/1000:4.1f}kΩ, ~{bend_deg:2.0f}°) click={'ON' if self.flex_on else 'off'}"
-            if r_ohms is not None
-            else f"adc={flex:4d} (check wiring) click={'ON' if self.flex_on else 'off'}"
-        )
 
-        # Immediate log lines when switch or right-click button changes state
+        # Immediate log lines when switch or button changes state
         if self.prev_paused is not None and paused != self.prev_paused:
             print(f"\n[SWITCH GPIO18] -> {sw_state}")
         if self.prev_btn_r is not None and btn_r != self.prev_btn_r:
-            print(f"\n[BTN_R  GPIO23] -> {btn_state} (held={int(self.right_held)})")
-        if self.prev_flex_on is not None and self.flex_on != self.prev_flex_on:
-            print(f"\n[FLEX   GPIO34] -> CLICK {'ENGAGED' if self.flex_on else 'RELEASED'} (adc={flex})")
+            print(f"\n[BUTTON GPIO23] -> {btn_state} (left click, state={self.left_state})")
 
         self.prev_paused = paused
         self.prev_btn_r = btn_r
-        self.prev_flex_on = self.flex_on
 
         # Periodic formatted status block when --debug or -t/--telemetry is active
         if (self.debug or Cfg.telemetry) and (now - self.hw_log_t >= 0.25):
@@ -475,7 +466,6 @@ class Engine:
             ]
             line = (
                 f"[HW] SW:{'ON ' if paused else 'OFF'} | BTN_R:{'DN' if btn_r else 'UP'} | "
-                f"FLEX:{flex_info} | "
                 f"MPU a=({ax:+6d},{ay:+6d},{az:+6d}) g_dps=({g_dps[0]:+5.1f},{g_dps[1]:+5.1f},{g_dps[2]:+5.1f}) "
                 f"h/v=({self.om_h:+5.1f},{self.om_v:+5.1f})"
             )
@@ -497,7 +487,7 @@ class Engine:
               f"om_h={self.om_h:+6.1f} om_v={self.om_v:+6.1f} | dx={self.sum_dx:+4d} dy={self.sum_dy:+4d} "
               f"remx={self.remx:+.2f} remy={self.remy:+.2f} n={max(1, self.sum_n)}")
         l3 = (f"[{t} I] gain={Cfg.gain:.0f} fwd={'Y' if Cfg.fwd_axis else 'X'} inv_x={int(Cfg.inv_x)} inv_y={int(Cfg.inv_y)} | "
-              f"flex={flex} flex_on={int(self.flex_on)} btn_r={btn_r} paused={paused} | "
+              f"twist={self.twist:+5.1f} btn_r={btn_r} paused={paused} | "
               f"left={self.left_state} down={int(self.left_down)} rheld={int(self.right_held)} frz={self.frz}")
         self.sum_dx = self.sum_dy = 0
         self.sum_n = 0
@@ -507,34 +497,41 @@ class Engine:
             self.tel_file.write(text + "\n")
             self.tel_file.flush()
 
-    def update_flex(self, flex):
-        if flex <= 5 or flex >= 4090 or not self.flex_ok:      # open/shorted/noisy wire never counts as a click
-            self.flex_on = False
-            self.flex_hi = self.flex_lo = 0
+    def update_twist(self, now):
+        if not Cfg.use_twist:
+            self.twist_on = False
+            self.twist_hi = self.twist_lo = 0
             return
-        d = abs(flex - self.flex_base)
-        if not self.flex_on:
-            self.flex_hi = self.flex_hi + 1 if d > self.flex_on_thr else 0
-            if self.flex_hi >= FLEX_CONFIRM:
-                self.flex_on, self.flex_lo = True, 0
+        d = abs(self.twist) if Cfg.twist_dir == 0 else self.twist * Cfg.twist_dir
+        if not self.twist_on:
+            self.twist_hi = self.twist_hi + 1 if d > Cfg.twist_deg else 0
+            if self.twist_hi >= TWIST_CONFIRM:
+                self.twist_on, self.twist_lo = True, 0
+                print(f"\n[TWIST] click ENGAGED ({self.twist:+.0f} deg)")
         else:
-            self.flex_lo = self.flex_lo + 1 if d < self.flex_off_thr else 0
-            if self.flex_lo >= FLEX_CONFIRM:
-                self.flex_on, self.flex_hi = False, 0
+            self.twist_lo = self.twist_lo + 1 if d < Cfg.twist_deg * TWIST_OFF_FRAC else 0
+            if self.twist_lo >= TWIST_CONFIRM:
+                self.twist_on, self.twist_hi = False, 0
+                print(f"\n[TWIST] click released ({self.twist:+.0f} deg)")
+        if abs(self.om_f) > TWIST_FREEZE_DPS:           # fast roll: keep the cursor still so the twist cannot nudge it
+            self.twist_frz_until = now + TWIST_AFTER_S
 
-    def buttons(self, btn_r, flex, now):
-        self.update_flex(flex)
-        left_in = down(VK_PERIOD) or (Cfg.use_flex and self.flex_on)
+    def buttons(self, btn_r, now):
+        key_in = down(VK_PERIOD) or bool(btn_r)      # tactile button (GPIO23) = left click / hold-drag
+        twist_in = Cfg.use_twist and self.twist_on
+        left_in = key_in or twist_in
         if self.left_state == "IDLE":
             if left_in:
                 self.left_state, self.left_t = "PENDING", now
+                self.left_src = "key" if key_in else "twist"
                 self.flush_pipe()                      # throw away the motion just before the press
         elif self.left_state == "PENDING":
+            hold_s = TWIST_HOLD_S if self.left_src == "twist" else HOLD_S
             if not left_in:                            # short press = click
                 self.set_left(True)
                 self.set_left(False)
                 self.left_state = "IDLE"
-            elif now - self.left_t > HOLD_S:           # long press = start drag
+            elif now - self.left_t > hold_s:           # long press = start drag
                 self.set_left(True)
                 self.left_state = "DRAGGING"
         elif self.left_state == "DRAGGING":
@@ -542,7 +539,7 @@ class Engine:
                 self.set_left(False)
                 self.left_state = "IDLE"
 
-        right_in = bool(btn_r) or down(VK_SLASH)
+        right_in = down(VK_SLASH)                      # right click: keyboard '/' only for now
         if right_in and not self.right_held:
             user32.mouse_event(RDOWN, 0, 0, 0, 0)
             self.right_held, self.right_t = True, now
@@ -554,12 +551,15 @@ class Engine:
     def hotkeys(self):
         e = self.edge
         if e.hit(VK_F5):
-            Cfg.show_flex = not Cfg.show_flex
-            print(f"\n[FLEX LIVE] {'ON' if Cfg.show_flex else 'OFF'}")
-        if e.hit(VK_F6):
-            Cfg.use_flex = not Cfg.use_flex
-            print(f"\n[FLEX CLICK] {'ON' if Cfg.use_flex else 'OFF'}"
-                  + ("" if self.flex_ok or not Cfg.use_flex else "  (warning: flex looks unwired/noisy)"))
+            Cfg.show_twist = not Cfg.show_twist
+            print(f"\n[TWIST LIVE] {'ON' if Cfg.show_twist else 'OFF'}")
+        if e.hit(VK_F3):
+            Cfg.use_twist = not Cfg.use_twist
+            print(f"\n[TWIST CLICK] {'ON' if Cfg.use_twist else 'OFF'}")
+        if e.hit(VK_F4):
+            Cfg.twist_dir = {0: 1, 1: -1, -1: 0}[Cfg.twist_dir]
+            print(f"\n[TWIST DIRECTION] {'either way' if Cfg.twist_dir == 0 else ('+ only' if Cfg.twist_dir > 0 else '- only')}"
+                  "  (watch the sign of the twist number with F5)")
         if e.hit(VK_F7):
             Cfg.fwd_axis = 1 - Cfg.fwd_axis
             print(f"\n[FWD AXIS] sensor {'Y' if Cfg.fwd_axis else 'X'} points along the fingers")
@@ -594,8 +594,8 @@ class Engine:
         self.countdown(3)
         self.calibrate()
         self.t_start = time.monotonic()
-        print("RUNNING.  F5 flex live | F6 flex click | F7 swap axis | F8 recal | F9 telemetry | F11/F12 invert X/Y | [ ] sensitivity | Ctrl+C exit")
-        last_flex_print = 0.0
+        print("RUNNING.  Button GPIO23 = LEFT click / hold-drag ('.' key too, '/' = right click) | F3 twist-click on/off | F4 twist direction | F5 twist live | F7 swap axis | F8 recal | F9 telemetry | F11/F12 invert X/Y | [ ] sensitivity | Ctrl+C exit")
+        last_twist_print = 0.0
         no_data_shown = False
         try:
             while True:
@@ -621,13 +621,9 @@ class Engine:
                 if Cfg.telemetry and now - self.tel_t >= TEL_INTERVAL:
                     self.tel_t = now
                     self.telemetry(now)
-                if Cfg.show_flex and not Cfg.telemetry and now - last_flex_print > 0.2:
-                    last_flex_print = now
-                    d = abs(self.last_flex - self.flex_base)
-                    r, ang = flex_estimate(self.last_flex)
-                    est = f"~{r / 1000:5.1f}k ~{ang:3.0f}deg" if r is not None else "open/0V   "
-                    print(f"\rflex={self.last_flex:4d} relaxed={self.flex_base:4.0f} delta={d:4.0f} "
-                          f"ON>{self.flex_on_thr:.0f} OFF<{self.flex_off_thr:.0f} click={'YES' if self.flex_on else 'no '} | {est}   ",
+                if Cfg.show_twist and not Cfg.telemetry and now - last_twist_print > 0.2:
+                    last_twist_print = now
+                    print(f"\rTWIST={self.twist:+6.1f} deg (click at +-{Cfg.twist_deg:.0f}) on={'YES' if self.twist_on else 'no '}   ",
                           end="", flush=True)
                 time.sleep(0.002)
         except KeyboardInterrupt:
@@ -661,7 +657,7 @@ def find_port(explicit):
 def hardware_checkup(ser, seconds=CHECKUP_S):
     """First-connect check: listen for valid frames + firmware diagnostics before calibration."""
     print(f"\n[CHECKUP] Listening on {ser.port} @ {ser.baudrate} baud for {seconds:g}s ...")
-    print("          Flip the PAUSE switch, press the right-click button, and bend the flex sensor now.")
+    print("          Flip the PAUSE switch and press the button now.")
     buf = b""
     frames = []
     errs = Counter()
@@ -688,23 +684,16 @@ def hardware_checkup(ser, seconds=CHECKUP_S):
     print(f"[CHECKUP] Valid 9-field frames: {n} (~{n / seconds:.0f} Hz over {seconds:.0f}s; firmware target 125 Hz)")
     if n:
         ax, ay, az, gx, gy, gz, flex, btn_r, paused = frames[-1]
-        print(f"          last: a=({ax},{ay},{az}) g=({gx},{gy},{gz}) flex={flex} btnR={btn_r} paused={paused}")
-        flexes = [f[6] for f in frames]
-        lo, hi = min(flexes), max(flexes)
-        print(f"[CHECKUP] FLEX  GPIO34: min={lo} max={hi} delta={hi - lo}")
-        if hi == 0:
-            print("          -> No ADC activity: check GPIO34 divider + 10k pull-down and the tether lead.")
-        elif hi - lo < 10:
-            print("          -> Bend the flex sensor during checkup; a small delta means it may be loose/unwired.")
+        print(f"          last: a=({ax},{ay},{az}) g=({gx},{gy},{gz}) btnR={btn_r} paused={paused}")
         btn_t = sum(1 for a, b in zip(frames, frames[1:]) if a[7] != b[7])
         pause_t = sum(1 for a, b in zip(frames, frames[1:]) if a[8] != b[8])
         print(f"[CHECKUP] BTN_R GPIO23: {btn_t} toggle(s) | PAUSE GPIO18: {pause_t} toggle(s)")
         if not btn_t:
-            print("          -> No button toggle seen; press the right-click button during checkup to verify.")
+            print("          -> No button toggle seen; press the button during checkup to verify.")
         if not pause_t:
             print("          -> No switch toggle seen; flip the pause switch during checkup to verify.")
     else:
-        print("[CHECKUP] FLEX/BTN_R/PAUSE: no frames yet, cannot evaluate inputs.")
+        print("[CHECKUP] BTN_R/PAUSE: no frames yet, cannot evaluate inputs.")
 
     diag_keys = ("ERR:NO_MPU", "ERR:I2C_READ", "ERR:MPU_INIT_FAILED")
     for key in diag_keys:
@@ -749,10 +738,12 @@ def main():
     ap.add_argument("--keep-accel", action="store_true", help="do not touch Windows pointer acceleration")
     ap.add_argument("-t", "--telemetry", action="store_true", help="print live variables (3 lines, 5x per second); F9 toggles it")
     ap.add_argument("--log", metavar="FILE", help="also write the telemetry lines to FILE (implies --telemetry)")
-    ap.add_argument("--fwd", choices=["x", "y"], default="y", help="sensor axis that points along the fingers (F7 swaps it live)")
+    ap.add_argument("--fwd", choices=["x", "y"], default="x", help="sensor axis that points along the fingers (F7 swaps it live)")
     ap.add_argument("--gain", type=float, default=Cfg.gain, help="pixels per degree (the [ and ] keys change it live)")
     ap.add_argument("--invx", action="store_true", help="invert X (F11)")
     ap.add_argument("--invy", action="store_true", help="invert Y (F12)")
+    ap.add_argument("--twist-deg", type=float, default=TWIST_DEG, help="roll (deg) from the calibrated pose that counts as a twist click")
+    ap.add_argument("--twist", action="store_true", help="enable the wrist-twist click (off by default; F3 toggles it live)")
     ap.add_argument("--dry", action="store_true", help="test run: read everything, but never move or click the real mouse")
     ap.add_argument("--skip-checkup", action="store_true", help="skip the 5 s first-connect hardware checkup")
     a = ap.parse_args()
@@ -760,6 +751,8 @@ def main():
     Cfg.telemetry = a.telemetry or bool(a.log)
     Cfg.gain = a.gain
     Cfg.inv_x, Cfg.inv_y = a.invx, a.invy
+    Cfg.twist_deg = max(8.0, a.twist_deg)
+    Cfg.use_twist = a.twist
     global user32
     if a.dry:
         user32 = DryUser32(user32)

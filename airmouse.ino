@@ -98,7 +98,7 @@ void setup() {
   pinMode(BTN_RIGHT, INPUT_PULLUP);
 
   Wire.begin(SDA_PIN, SCL_PIN);
-  Wire.setClock(400000);
+  Wire.setClock(50000);
   Wire.setTimeOut(30);   // ms: never hang forever on a flexing/loose wire
   delay(300);
 

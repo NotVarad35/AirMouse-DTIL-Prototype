@@ -21,3 +21,11 @@ bycla/clone_repos.ps1
 telemetry_run1.txt
 
 Windows PowerShell.txt
+
+# Local-only files (never commit)
+local_notes_*.txt
+*.winmd
+KDE Connect Installer.exe
+run.log
+*.log.txt
+CLAUDE_CODE_HANDOFF.md
