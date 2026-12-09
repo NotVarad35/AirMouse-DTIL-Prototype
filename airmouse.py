@@ -213,6 +213,8 @@ class Engine:
         self.prev_paused = None
         self.prev_btn_r = None
         self.hw_log_t = 0.0
+        self.stop_flag = False               # set by the GUI to end run()
+        self.recal_req = False               # set by the GUI to recalibrate
 
     # ---------- serial ----------
     def frames(self):
@@ -612,7 +614,13 @@ class Engine:
         last_twist_print = 0.0
         no_data_shown = False
         try:
-            while True:
+            while not self.stop_flag:
+                if self.recal_req:
+                    self.recal_req = False
+                    self.release_all()
+                    center_cursor()
+                    self.countdown(3)
+                    self.calibrate(fatal=False)
                 tx = ty = 0
                 now = time.monotonic()
                 for f in self.frames():
