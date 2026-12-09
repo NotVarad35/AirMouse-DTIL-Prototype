@@ -60,7 +60,7 @@ TWIST_AFTER_S = 0.20       # cursor stays frozen this long after a fast roll
 
 class Cfg:
     gain = 16.0           # pixels per degree of
-    x_boost = 1.5         # extra px/deg on the horizontal axis only (--xboost)
+    x_boost = 0.0         # extra px/deg on the horizontal axis only (--xboost)
     inv_x = False          # F11
     inv_y = False          # F12
     fwd_axis = 0           # F7: sensor axis that points along the fingers (1 = Y, 0 = X)
