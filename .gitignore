@@ -29,3 +29,6 @@ KDE Connect Installer.exe
 run.log
 *.log.txt
 CLAUDE_CODE_HANDOFF.md
+build/
+dist/
+*.spec
